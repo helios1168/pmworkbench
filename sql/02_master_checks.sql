@@ -178,7 +178,6 @@ UNION ALL
 SELECT 7, '7_final', PH.KEY_ID
 FROM tmp_pop PH
 JOIN tmp_oa5q O ON PH.KEY_ID = O.KEY_ID
-LEFT JOIN tmp_trm TRM ON PH.KEY_ID = TRM.{{C010}}
 WHERE O.RELEASE_DATE <= '2026-09-01';
 
 -- ====================================================================================================
@@ -272,8 +271,8 @@ FROM {{T07}};
 -- ====================================================================================================
 -- C. Attrition. Question: how many units survive each step of the build, recomputed from the source tables?
 --    unit_count = distinct keys, row_count = rows (population joined to the step, so duplicates and fan-out show).
---    Step 5 is before the one-row-per-unit reduction. Step 7 also includes the termination join, so its row_count is
---    the row count the master table should have, and its unit_count the distinct keys it should have.
+--    Step 5 is before the one-row-per-unit reduction. The termination join comes before that reduction in the build,
+--    so it never adds rows; step 7's row_count is the row count the master table should have.
 -- ====================================================================================================
 CREATE OR REPLACE TEMPORARY TABLE tmp_out_c AS
 SELECT 'C_STEPS' AS SECTION, STEP_NAME AS ITEM, CAST(NULL AS VARCHAR) AS COLUMN_NAME, 'unit_count' AS METRIC, COUNT(DISTINCT KEY_ID)::VARCHAR AS VALUE, STEP_NO * 10 AS SORT_KEY

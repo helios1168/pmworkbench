@@ -351,7 +351,7 @@ def test_c_attrition_by_hand():
     units = {"1_population": 11, "2_issue_txn": 9, "3_details": 8, "4_product": 7, "5_rate_match": 6,
              "6_hold_period": 5, "7_final": 4}
     rows = {"1_population": 12, "2_issue_txn": 10, "3_details": 9, "4_product": 8, "5_rate_match": 10,
-            "6_hold_period": 6, "7_final": 7}
+            "6_hold_period": 6, "7_final": 5}  # 4 units + the doubled population key; termination rows add none
     check("C_STEPS", "unit_count", units)
     check("C_STEPS", "row_count", rows)
 
