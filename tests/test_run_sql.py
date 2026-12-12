@@ -1,5 +1,5 @@
 """
-test_run_sql.py -- `tools/snowflake/run_sql.py`: a SQL file's last result, as Snowsight's Run All shows it.
+test_run_sql.py -- `tools/run_sql.py`: a SQL file's last result, as Snowsight's Run All shows it.
 
 A fake connector: the last statement with rows is what shows and what lands in last.csv, the snapshot stops at ROWS rows,
 and a failing statement prints which one failed and returns 1.
@@ -19,8 +19,14 @@ import time
 import types
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-sys.path.insert(0, os.path.join(ROOT, "tools", "snowflake"))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
 import run_sql  # noqa: E402
+import atexit, shutil  # noqa: E402
+
+_SCRATCH = tempfile.mkdtemp()  # main() writes _filled.sql, piped() _pipe.sql: both into here, never into the repo's data/safe
+atexit.register(shutil.rmtree, _SCRATCH, True)
+run_sql.FILLED = os.path.join(_SCRATCH, "_filled.sql")
+run_sql.ROOT, run_sql.NAMES = _SCRATCH, os.path.join(_SCRATCH, "names.csv")
 
 
 class Err(Exception):
@@ -215,9 +221,102 @@ def test_then_follows_nested_files_and_refuses_a_loop():
             assert run_sql.THEN.findall(line) == ["s/unmatched.sql"], line
 
 
-def test_statements_drops_what_snowflake_refuses_as_empty():
+def test_statements_drops_what_the_database_refuses_as_empty():
     got = run_sql.statements("select 1;;\n-- c\nselect 2;\n;\n-- ran x\n-- A B\n", fake_split)
     assert got == "select 1;\nselect 2;", repr(got)
+
+
+def run_tokens(sql, names_text, results=([(1,)],)):
+    """(exit code, output, SQL the fake database got, connect calls, _filled.sql text or None) for sql with names.csv
+    holding names_text (None: no file), all of it in a temp dir; nothing lands in the repo."""
+    mod = fake_connector(list(results))
+    connects, real_connect = [], mod.connect
+    mod.connect = lambda **kw: connects.append(kw) or real_connect(**kw)
+    saved = {k: sys.modules.get(k) for k in ("snowflake", "snowflake.connector")}
+    sys.modules.update({"snowflake": types.SimpleNamespace(connector=mod), "snowflake.connector": mod})
+    old = run_sql.ROOT, run_sql.NAMES, run_sql.FILLED, run_sql.OUT, run_sql.URL, run_sql.CREDS
+    SEEN.clear()
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            run_sql.ROOT, run_sql.NAMES, run_sql.FILLED = d, os.path.join(d, "safe", "names.csv"), os.path.join(d, "safe", "_filled.sql")
+            run_sql.OUT, run_sql.URL, run_sql.CREDS = os.path.join(d, "safe", "last.csv"), os.path.join(d, "none.txt"), os.path.join(d, "none2.txt")
+            if names_text is not None:
+                os.makedirs(os.path.join(d, "safe"))
+                open(run_sql.NAMES, "w", encoding="utf-8", newline="").write(names_text)
+            sql_path = os.path.join(d, "q.sql")
+            open(sql_path, "w").write(sql)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = run_sql.main(sql_path)
+            filled = open(run_sql.FILLED, encoding="utf-8").read() if os.path.exists(run_sql.FILLED) else None
+            where = run_sql.NAMES
+    finally:
+        run_sql.ROOT, run_sql.NAMES, run_sql.FILLED, run_sql.OUT, run_sql.URL, run_sql.CREDS = old
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    return code, buf.getvalue().replace(where, "<NAMES>"), list(SEEN), connects, filled
+
+
+NAMES_CSV = ('token,real\r\nD01,dbx\r\nS01,sch\r\nT01,dbx.sch.tbl\r\nC001,col_a\r\n'
+             'V01,"a, ""b"""\r\n')
+
+
+def test_tokens_of_all_five_kinds_are_filled_and_the_filled_sql_is_saved():
+    sql = "select {{C001}} from {{T01}} where x = '{{V01}}' and y = {{D01}}.{{S01}}.z;"
+    want = "select col_a from dbx.sch.tbl where x = 'a, \"b\"' and y = dbx.sch.z;"
+    for text in (NAMES_CSV, "\ufeff" + NAMES_CSV):  # a BOM (Excel's UTF-8) is accepted
+        code, out, seen, connects, filled = run_tokens(sql, text)
+        assert code == 0 and seen == [want] and filled == want and len(connects) == 1, (code, out, seen, filled)
+        assert "dbx" not in out and "col_a" not in out  # real names are not printed
+
+
+def test_a_token_in_a_then_file_is_filled_too():
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "sql"))
+        open(os.path.join(d, "sql", "b.sql"), "w").write("select {{C001}} from {{T01}}")
+        old = run_sql.ROOT
+        run_sql.ROOT = d
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                text = run_sql.with_then("--then sql/b.sql\n")
+        finally:
+            run_sql.ROOT = old
+        assert run_sql.FIND.findall(text) == ["C001", "T01"]  # inlined before fill() looks
+
+
+def test_a_missing_malformed_or_unreadable_token_stops_before_connecting():
+    for sql, names, must in (
+            ("select {{C002}} from {{T01}}", NAMES_CSV, ["{{C002}}"]),  # well-formed, no row
+            ("select {{name}}", NAMES_CSV, ["malformed token {{name}}"]),
+            ("select {{C1}}", NAMES_CSV, ["malformed token {{C1}}"]),
+            ("select {{C001}}", None, ["names.csv not found", "{{C001}}"]),  # no key file at all
+            ("select {{ C001 }}", NAMES_CSV, ["malformed token"])):
+        code, out, seen, connects, filled = run_tokens(sql, names)
+        assert code == 1 and connects == [] and seen == [] and filled is None, (sql, code, out)
+        assert all(m in out for m in must) and "<NAMES>" in out and "latest email" in out, (sql, out)
+        assert "col_a" not in out and "dbx" not in out
+
+
+def test_sql_without_tokens_runs_unchanged_with_no_names_file():
+    code, out, seen, connects, filled = run_tokens("select 1", None)
+    assert code == 0 and seen == ["select 1"] and len(connects) == 1 and filled == "select 1", (code, out)
+
+
+def test_database_error_text_shows_tokens_not_real_names():
+    code, out, *_ = run_tokens("select {{C001}}", NAMES_CSV, results=(Err,))
+    assert code == 1 and "ERROR in statement 1" in out
+    # fake Err text has no names; mask() itself:
+    old = run_sql.NAMES
+    with tempfile.TemporaryDirectory() as d:
+        run_sql.NAMES = os.path.join(d, "n.csv")
+        open(run_sql.NAMES, "w").write(NAMES_CSV)
+        try:
+            assert run_sql.mask("Object 'dbx.sch.tbl' does not exist") == "Object '{{T01}}' does not exist"
+        finally:
+            run_sql.NAMES = old
 
 
 KEYS = {"account": "a", "user": "u", "authentication": "externalbrowser", "role": "r", "warehouse": "w", "database": "d", "schema": "s"}

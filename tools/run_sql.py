@@ -1,7 +1,7 @@
-"""Run one SQL file against Snowflake the way Snowsight's Run All does: every statement in one session, then a snapshot
+"""Run one SQL file against the database the way Snowsight's Run All does: every statement in one session, then a snapshot
 of the last statement's result (its first rows) on screen and all of its rows in data/safe/last.csv (gitignored).
 
-    .\\.venv\\Scripts\\python.exe tools\\snowflake\\run_sql.py <file.sql>
+    .\\.venv\\Scripts\\python.exe tools\\run_sql.py <file.sql>
 
 A line `--then <path>` (repo-relative) runs that file next in the same session, so its result is the one shown, and
 that file's own --then lines after it: data/safe/prep.sql may end with `--then sql/profile.sql`, and a scratch
@@ -12,14 +12,20 @@ data/safe/credentials_path.txt (set with tools/dev/use_credentials.ps1), else [d
 ~/.snowflake/connections.toml. With data/safe/snowsight_url.txt holding any Snowsight query-detail URL copied from the
 browser, it also opens that page for the last result (Snowsight shows a query's results to the user who ran it). It
 always exits 0 and writes only to stdout: Helix's :sh hides the output of a failing command, and shows stderr instead of
-stdout when a command writes both. This runs a file exactly as it is.
+stdout when a command writes both. This runs a file as it is, once its {{X}} tokens are filled.
+
+Tokens: every database, schema, table, column and named value in the SQL is an opaque token ({{D01}} database, {{S01}}
+schema, {{T01}} full table path, {{C001}} column, {{V01}} value). data/safe/names.csv (`token,real`, gitignored) holds the
+real text. main() fills the tokens after --then files are inlined and before anything connects, writes the filled query to
+data/safe/_filled.sql and runs that. A malformed or unlisted token stops the run with a message and no login. SQL with
+no tokens runs unchanged. F5, F6 (--stdin) and the session all go through main(), so all fill.
 
 Output into the buffer: `run_sql.py --stdin` (Helix F6, :pipe on the selection, any buffer, a scratch one too) runs the SQL
 it reads and prints it back unchanged with the output after it as `-- ` comment lines, so the result lands under the
 query and does not run next time, and opens no browser tab (F5 does).  It goes through data/safe/_pipe.sql, so the
 session can run it.
 
-One login a day: `run_sql.py --serve` (tools/snowflake/sql_session.ps1, in its own terminal pane) logs in once, keeps that
+One login a day: `run_sql.py --serve` (tools/sql_session.ps1, in its own terminal pane) logs in once, keeps that
 session alive and runs each file F5 sends it on 127.0.0.1:PORT, guarded by a token in data/safe/sql_session.token.  With
 no session running, F5 logs in itself (a browser login each time: the account's ALLOW_ID_TOKEN is false, owner
 2026-11-18).  The session keeps SET variables and temporary tables between runs, as a Snowsight worksheet does.
@@ -40,7 +46,11 @@ import traceback
 import webbrowser
 
 ROWS = 50
-ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+NAMES = os.path.join(ROOT, "data", "safe", "names.csv")  # header `token,real`
+FILLED = os.path.join(ROOT, "data", "safe", "_filled.sql")
+FIND = re.compile(r"\{\{([^{}\n]*)\}\}")
+KIND = re.compile(r"^(D\d{2}|S\d{2}|T\d{2}|C\d{3}|V\d{2})$")  # database, schema, table, column, value
 OUT = os.path.join(ROOT, "data", "safe", "last.csv")
 URL = os.path.join(ROOT, "data", "safe", "snowsight_url.txt")
 THEN = re.compile(r"^\s*--\s*then\s+(\S+)\s*$", re.M | re.I)  # --then <path>, -- then, indented, any case
@@ -94,8 +104,44 @@ def with_then(sql, seen=()):
     return sql
 
 
+def names(path=None):
+    """{token: real text} from names.csv (`token,real`, BOM accepted); {} when the file is absent."""
+    path = path or NAMES
+    if not os.path.exists(path):
+        return {}
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return {r.get("token"): r.get("real") for r in csv.DictReader(f)}
+
+
+def mask(text):
+    """text with each real name turned back into its token, for the database's error text (only result rows show real names)."""
+    for tok, real in sorted(names().items(), key=lambda kv: -len(kv[1] or "")):
+        if real:
+            text = text.replace(real, "{{%s}}" % tok)
+    return text
+
+
+def fill(sql, names_path=None):
+    """(sql with every {{X}} replaced by its real text from names.csv, None), or (None, the message saying which tokens are
+    malformed or missing).  One pass, so a real text that holds {{...}} is not read again."""
+    names_path = names_path or NAMES
+    found = list(dict.fromkeys(FIND.findall(sql)))
+    if not found:
+        return sql, None
+    bad = [t for t in found if not KIND.match(t)]
+    real = names(names_path)
+    missing = [t for t in found if KIND.match(t) and real.get(t) is None]
+    if not (bad or missing):
+        return FIND.sub(lambda m: real[m.group(1)], sql), None
+    msg = "not run: " + "; ".join(x for x in (
+        bad and "malformed token " + ", ".join("{{%s}}" % t for t in bad) + " (a token is D01, S01, T01, C001 or V01)",
+        missing and ("no row in names.csv for " if os.path.exists(names_path) else "names.csv not found, needed for ") +
+        ", ".join("{{%s}}" % t for t in missing)) if x)
+    return None, f"{msg}\nUpdate {names_path} from the latest email."
+
+
 def statements(sql, split):
-    """sql as its statements, comments removed, without the pieces Snowflake refuses as empty: a comment-only one (a
+    """sql as its statements, comments removed, without the pieces the database refuses as empty: a comment-only one (a
     last --then line, F6's earlier output) or a bare ; (a doubled ;;).  split is the connector's split_statements."""
     return "\n".join(s for s, _ in split(io.StringIO(sql), remove_comments=True) if s.strip(" \t\r\n;"))
 
@@ -114,7 +160,13 @@ def main(path, conn=None, browser=True):
     print(f"ran {os.path.relpath(path, ROOT)}")
     with open(path, encoding="utf-8") as f:
         sql = f.read()
-    sql = with_then(sql)
+    sql, problem = fill(with_then(sql))
+    if problem:
+        print(problem)
+        return 1
+    os.makedirs(os.path.dirname(FILLED), exist_ok=True)
+    with open(FILLED, "w", encoding="utf-8", newline="") as f:
+        f.write(sql)
     t, n, last, qid = time.time(), 0, None, None
     with (contextlib.nullcontext(conn) if conn else login()) as conn:
         try:
@@ -124,7 +176,7 @@ def main(path, conn=None, browser=True):
                 if cur.description:
                     last, qid = ([d[0] for d in cur.description], cur.fetchall()), cur.sfqid
         except snowflake.connector.errors.Error as e:
-            print(f"ERROR in statement {n + 1} ({n} ran):\n{e}")
+            print(f"ERROR in statement {n + 1} ({n} ran):\n{mask(str(e))}")
             return 1
     if n == 0:
         print("nothing to run: the SQL is only comments (a line that runs a file reads --then <path from the repo root>)")
@@ -194,7 +246,7 @@ def run(path, browser=True):
     if out is None:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            print("no SQL session running (start .\\tools\\snowflake\\sql_session.ps1 to log in once): logging in")
+            print("no SQL session running (start .\\tools\\sql_session.ps1 to log in once): logging in")
             try:
                 main(path, browser=browser)
             except BaseException:

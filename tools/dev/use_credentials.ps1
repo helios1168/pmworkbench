@@ -1,4 +1,4 @@
-# Points run_sql.py at an existing Snowflake credentials JSON, left where it is (never copied into the repo).
+# Points run_sql.py at an existing credentials JSON, left where it is (never copied into the repo).
 # From the repo root:  .\tools\dev\use_credentials.ps1 C:\path\to\credentials.json
 # Writes its full path to data\safe\credentials_path.txt (gitignored); only key names are printed, never values.
 param([Parameter(Mandatory = $true)][string]$Path)

@@ -1,4 +1,4 @@
-# Creates .venv in this repo if missing and installs requirements.txt into it (what tools\snowflake\run_sql.py needs).
+# Creates .venv in this repo if missing and installs requirements.txt into it (what tools\run_sql.py needs).
 # From the repo root:  .\tools\dev\setup_venv.ps1
 # Rerunning is safe: an existing .venv is kept and the pins are installed again. Needs Python 3 on PATH as `python` (or `py`) for the first run.
 $ErrorActionPreference = "Stop"

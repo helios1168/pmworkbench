@@ -1,0 +1,8 @@
+# Repo-local: Helix merges this with the global config, and these keys override the global F5/F6 only inside this repo
+# (td keeps its own). Run from the repo root, so the relative paths hold.
+[keys.normal]
+F5 = [':write', ':sh .\.venv\Scripts\python.exe tools\run_sql.py %{buffer_name}']
+F6 = ':pipe .\.venv\Scripts\python.exe tools\run_sql.py --stdin'
+
+[keys.select]
+F6 = ':pipe .\.venv\Scripts\python.exe tools\run_sql.py --stdin'

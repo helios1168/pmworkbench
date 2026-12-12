@@ -2,7 +2,7 @@
 
 ## Purpose and public-repo rule
 
-SQL and scripts the owner runs on a Windows 11 work machine against Snowflake. Context and analysis notes live in a private repo. **This repo is public**: never write a company name, a project or programme name, a product name, a person's name, any business context (what the data is for, what the analysis decides), or any data value or result. Real Snowflake column names are allowed; table names are `SET` variables. Before every commit, run the masked-word grep kept in the private repo (`modeling/AGENTS.md`, "Public-repo rule"); it is not listed here because the list itself would leak. Fix each hit.
+SQL and scripts the owner runs on a Windows 11 work machine against the database. Context and analysis notes live in a private repo. **This repo is public**: never write a company name, a project or programme name, a product name, a person's name, any business context (what the data is for, what the analysis decides), or any data value or result. No database, schema, table or column name and no named literal value appears here: SQL holds only opaque tokens (see SQL conventions). Before every commit, run the masked-word grep kept in the private repo (`modeling/AGENTS.md`, "Public-repo rule"); it is not listed here because the list itself would leak. Fix each hit. Also check that every `{{...}}` in `sql/` matches the token pattern.
 
 ## Data boundary
 
@@ -21,16 +21,16 @@ Clone: `C:\Users\ntlee\pmworkbench`, branch `m5-studio/modeling`. PowerShell, no
 - Full Windows path for every file named, e.g. `C:\Users\ntlee\pmworkbench\data\safe\last.csv`. Scripts print the absolute paths they write.
 - Login is the credentials JSON named in `data\safe\credentials_path.txt` (set once with `.\tools\dev\use_credentials.ps1 <path>`), else `[default]` in connections.toml.
 - Scripts cannot run on the Mac: say what was and was not tested.
-- Helix: F5 (whole file) and F6 (selection) run through `tools\snowflake\run_sql.py`; `.\tools\snowflake\sql_session.ps1` in its own pane logs in once a day. Key lines: https://github.com/helios1168/td/blob/m5-studio/maps/AGENTS.md, section "Developer experience".
+- Helix: F5 (whole file) and F6 (selection) run through `tools\run_sql.py`, bound in the repo-local `.helix/config.toml`; `.\tools\sql_session.ps1` in its own pane logs in once a day. Key lines: https://github.com/helios1168/td/blob/m5-studio/maps/AGENTS.md, section "Developer experience".
 
 ## SQL conventions
 
 SQL files go under `sql/`.
 
-- Full `database.schema.table` paths everywhere (CTEs exempt).
-- Role, database, schema and table names are `SET` variables in gitignored `data\safe\vars.sql`, read with `IDENTIFIER($name)`; the owner types the values there. Example: `SET tbl_a = 'db.schema.table';` then `FROM IDENTIFIER($tbl_a)`.
+- Every database, schema, table, column and named literal is an opaque token: `{{D01}}`, `{{S01}}`, `{{T01}}` (full table path), `{{C001}}`, `{{V01}}`. Never a descriptive token name.
+- The key is gitignored `data\safe\names.csv` (`token,real`); its master copy is in the private repo and reaches the work machine by email. `tools\run_sql.py` fills the tokens, stops on a missing one, and writes the filled query to `data\safe\_filled.sql` for reading.
 - One Run All file ends in one result (parts are temporary tables with the same columns, unioned last).
-- Test on made-up tables in DuckDB first. Snowflake behaviour is settled only by the Snowflake docs or the owner, never by DuckDB passing.
+- Test on made-up tables in DuckDB first. The database's behaviour is settled only by its docs or the owner, never by DuckDB passing.
 
 ## Branch
 

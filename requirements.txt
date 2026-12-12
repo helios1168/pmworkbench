@@ -1,4 +1,4 @@
-# Work machine (Windows 11) venv for tools\snowflake\run_sql.py. Made by: .\tools\dev\setup_venv.ps1
+# Work machine (Windows 11) venv for tools\run_sql.py. Made by: .\tools\dev\setup_venv.ps1
 # run_sql.py needs the connector (browser login, fetchall) and pandas (the on-screen table). No pyarrow: it never calls fetch_pandas_*.
 # connector 4.8.1 is the version tests/test_run_sql.py was checked against; bump deliberately.
 snowflake-connector-python==4.8.1
