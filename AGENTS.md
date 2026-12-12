@@ -32,7 +32,7 @@ SQL files go under `sql/`.
 - The key is gitignored `data\safe\names.csv` (`token,real`); its master copy is in the private repo and reaches the work machine by email. `tools\run_sql.py` fills the tokens, stops on a missing one, and writes the filled query to `data\safe\_filled.sql` for reading.
 - One Run All file ends in one result (parts are temporary tables with the same columns, unioned last).
 - Test on made-up tables in DuckDB first. The database's behaviour is settled only by its docs or the owner, never by DuckDB passing.
-- Tests run on the Mac, not the work machine: `uv run --no-project --python /Users/Shared/sv-ntlee/pm/.venv/bin/python3 --with duckdb python tests/run_all.py` (DuckDB is not in `requirements.txt`, which is the work machine's).
+- Tests run on the Mac, not the work machine: `uv run --no-project --python <the private repo's .venv python> --with duckdb python tests/run_all.py` (DuckDB is not in `requirements.txt`, which is the work machine's).
 
 ## Branch
 
