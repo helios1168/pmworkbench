@@ -668,7 +668,9 @@ GROUP BY LBL, RKL, BAL_B, BAL_O;
 --    wd_share_0_10 (< 10%), wd_share_10_50, wd_share_50_90, wd_share_90_plus; wd_av_null_or_0 = no usable account
 --    value; wd_none = no withdrawal. Per group: units, and those whose first termination row is within 0..90 days
 --    after the release date or later than that. Withdrawal amounts: per group and overall (all_withdrawals), units
---    with a withdrawal total, and the sum and p50 of those per-key totals (only with MIN_N or more such keys).
+--    with a withdrawal total, and the p50 of those per-key totals (only with MIN_N or more such keys). The sum comes back
+--    for all_withdrawals only (same MIN_N rule): sums are additive, so a published overall sum minus published group
+--    sums would give a suppressed group's exact total; medians are not additive.
 -- ====================================================================================================
 CREATE OR REPLACE TEMPORARY TABLE tmp3_inf0 AS
 SELECT M.KEY_ID, M.RELEASE_DATE, M.ACCT_VAL, T.FIRST_TRM, COALESCE(T.N_UNDATED, 0) AS N_UNDATED
@@ -787,7 +789,7 @@ SELECT 'D_PARTIAL_WD', ITEM, '{{C084}}', 'wd_total_sum', S::VARCHAR,
     4000 + CASE ITEM WHEN 'all_withdrawals' THEN 10 WHEN 'wd_share_0_10' THEN 20 WHEN 'wd_share_10_50' THEN 30
                      WHEN 'wd_share_50_90' THEN 40 WHEN 'wd_share_90_plus' THEN 50 ELSE 60 END + 2
 FROM tmp3_wds
-WHERE N >= (SELECT MIN_N FROM tmp3_param)
+WHERE ITEM = 'all_withdrawals' AND N >= (SELECT MIN_N FROM tmp3_param)
 UNION ALL
 SELECT 'D_PARTIAL_WD', ITEM, '{{C084}}', 'wd_total_p50', P50::VARCHAR,
     4000 + CASE ITEM WHEN 'all_withdrawals' THEN 10 WHEN 'wd_share_0_10' THEN 20 WHEN 'wd_share_10_50' THEN 30

@@ -594,10 +594,25 @@ def test_d_withdrawal_amounts_per_group_and_overall():
     # per-key totals: 100 (0-10%), 400 (10-50%), 600 (50-90%), 950 (90%+), 100 (no usable account value)
     check(d, "wd_total_unit_count", {"all_withdrawals": 5, "wd_share_0_10": 1, "wd_share_10_50": 1, "wd_share_50_90": 1,
                                      "wd_share_90_plus": 1, "wd_av_null_or_0": 1}, "tx_wdl")
-    check(d, "wd_total_sum", {"all_withdrawals": 2150, "wd_share_0_10": 100, "wd_share_10_50": 400, "wd_share_50_90": 600,
-                              "wd_share_90_plus": 950, "wd_av_null_or_0": 100}, "tx_wdl")
+    check(d, "wd_total_sum", {"all_withdrawals": 2150}, "tx_wdl")  # overall only: group sums would be additive leaks
     check(d, "wd_total_p50", {"all_withdrawals": 400, "wd_share_90_plus": 950}, "tx_wdl")
     absent(d, "wd_none", "tx_wdl", "wd_total_sum")
+
+
+def test_d_no_group_sum_so_overall_minus_groups_cannot_reveal_a_singleton():
+    def extra(duck):  # 10 keys withdrawing 50 (0-10% of 1000), 1 withdrawing 600 (50-90%)
+        for i in range(11):
+            key = k(8000 + i)
+            add_master(duck, key, "PLANV")
+            ins(duck, T_TXN, tx(key, "K_WDL", 20190201, 3, wdl=50 if i < 10 else 600))
+    rows = run_with(extra, min_n=10)
+    d = "D_PARTIAL_WD"
+    sums = [r for r in rows if r[0] == d and r[3] == "wd_total_sum"]
+    assert [r[1] for r in sums] == ["all_withdrawals"], sums
+    # the shared fixture adds one key to each of these groups (100 and 600): 11 and 2
+    assert val(rows, d, "wd_share_0_10", "tx_wdl", "wd_total_unit_count") == "11"
+    assert val(rows, d, "wd_share_50_90", "tx_wdl", "wd_total_unit_count") == "2"
+    assert float(val(rows, d, "all_withdrawals", "tx_wdl", "wd_total_sum")) == 2150 + 10 * 50 + 600
 
 
 def test_d_undated_terminations_are_unknown_not_in_force():
@@ -695,7 +710,7 @@ def test_disclosure_the_minimum_is_inclusive_and_needs_non_null_values():
         assert not [r for r in rows if r[0] == f and r[1] == code and STATS.search(r[3])], code
     # D: 0-10% group = 1 + 9 keys (sum 100 + 9 x 50, median 50); 10-50% = 1 + 8 keys = 9, count only
     assert val(rows, d, "wd_share_0_10", "tx_wdl", "wd_total_unit_count") == "10"
-    assert float(val(rows, d, "wd_share_0_10", "tx_wdl", "wd_total_sum")) == 550
+    assert val(rows, d, "wd_share_0_10", "tx_wdl", "wd_total_sum") is None  # no group-level sum, even above MIN_N
     assert float(val(rows, d, "wd_share_0_10", "tx_wdl", "wd_total_p50")) == 50
     assert val(rows, d, "wd_share_10_50", "tx_wdl", "wd_total_unit_count") == "9"
     assert val(rows, d, "wd_share_10_50", "tx_wdl", "wd_total_sum") is None
