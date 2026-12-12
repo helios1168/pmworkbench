@@ -19,6 +19,7 @@ Clone: `C:\Users\ntlee\pmworkbench`, branch `m5-studio/modeling`. PowerShell, no
 - First time: `git clone -b m5-studio/modeling https://github.com/helios1168/pmworkbench.git C:\Users\ntlee\pmworkbench`, then `.\tools\dev\setup_venv.ps1`. Afterwards: `git pull`.
 - **Nothing is pasted.** Every command, query or edit is a committed file; tell the owner the one line to type, e.g. `git pull` or "open `sql\profile.sql`, F5".
 - Full Windows path for every file named, e.g. `C:\Users\ntlee\pmworkbench\data\safe\last.csv`. Scripts print the absolute paths they write.
+- Login is the credentials JSON named in `data\safe\credentials_path.txt` (set once with `.\tools\dev\use_credentials.ps1 <path>`), else `[default]` in connections.toml.
 - Scripts cannot run on the Mac: say what was and was not tested.
 - Helix: F5 (whole file) and F6 (selection) run through `tools\snowflake\run_sql.py`; `.\tools\snowflake\sql_session.ps1` in its own pane logs in once a day. Key lines: https://github.com/helios1168/td/blob/m5-studio/maps/AGENTS.md, section "Developer experience".
 

@@ -7,7 +7,8 @@ A line `--then <path>` (repo-relative) runs that file next in the same session, 
 that file's own --then lines after it: data/safe/prep.sql may end with `--then sql/profile.sql`, and a scratch
 buffer holding only `--then data/safe/prep.sql` runs both with F6, the output under that line.  The file is always named:
 guessing it (the .sql saved last) ran the wrong script. The popup's first
-line names the file it ran. The connection is [default] in
+line names the file it ran. The connection is the credentials JSON named in
+data/safe/credentials_path.txt (set with tools/dev/use_credentials.ps1), else [default] in
 ~/.snowflake/connections.toml. With data/safe/snowsight_url.txt holding any Snowsight query-detail URL copied from the
 browser, it also opens that page for the last result (Snowsight shows a query's results to the user who ran it). It
 always exits 0 and writes only to stdout: Helix's :sh hides the output of a failing command, and shows stderr instead of
@@ -44,8 +45,29 @@ OUT = os.path.join(ROOT, "data", "safe", "last.csv")
 URL = os.path.join(ROOT, "data", "safe", "snowsight_url.txt")
 THEN = re.compile(r"^\s*--\s*then\s+(\S+)\s*$", re.M | re.I)  # --then <path>, -- then, indented, any case
 TOKEN = os.path.join(ROOT, "data", "safe", "sql_session.token")
+CREDS = os.path.join(ROOT, "data", "safe", "credentials_path.txt")  # one line: path of the credentials JSON, left where it is
 PORT = 47821
 QID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def login(**extra):
+    """snowflake.connector.connect with the JSON named in CREDS (key `authentication` renamed `authenticator`), else [default]."""
+    import snowflake.connector
+    if not os.path.exists(CREDS):
+        return snowflake.connector.connect(connection_name="default", **extra)
+    with open(CREDS, encoding="utf-8-sig") as f:
+        path = f.read().strip().strip("\"'")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            params = json.load(f)
+        if not isinstance(params, dict):
+            raise ValueError("top level is not an object")
+    except (OSError, ValueError) as e:  # values never printed: JSON errors can quote them, so only the type and path
+        raise SystemExit(f"credentials file {path!r} (named in {CREDS}) cannot be read as a JSON object: {type(e).__name__}. "
+                         "Fix the path with tools\\dev\\use_credentials.ps1 <path> or delete credentials_path.txt to use [default].")
+    if "authentication" in params:
+        params["authenticator"] = params.pop("authentication")
+    return snowflake.connector.connect(**params, **extra)
 
 
 def snowsight_url(qid, path=None):
@@ -94,7 +116,7 @@ def main(path, conn=None, browser=True):
         sql = f.read()
     sql = with_then(sql)
     t, n, last, qid = time.time(), 0, None, None
-    with (contextlib.nullcontext(conn) if conn else snowflake.connector.connect(connection_name="default")) as conn:
+    with (contextlib.nullcontext(conn) if conn else login()) as conn:
         try:
             from snowflake.connector.util_text import split_statements
             for cur in conn.execute_stream(io.StringIO(statements(sql, split_statements))):
@@ -127,8 +149,7 @@ def main(path, conn=None, browser=True):
 
 def serve(port=PORT, connect=None):
     """Log in once and run each file a client sends, in that one session, until stopped (Ctrl+C)."""
-    import snowflake.connector
-    connect = connect or (lambda: snowflake.connector.connect(connection_name="default", client_session_keep_alive=True))
+    connect = connect or (lambda: login(client_session_keep_alive=True))
     conn, token = connect(), secrets.token_hex(16)
     os.makedirs(os.path.dirname(TOKEN), exist_ok=True)
     with open(TOKEN, "w") as f:

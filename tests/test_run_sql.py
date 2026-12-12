@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import io
+import json
 import os
 import sys
 import socket
@@ -217,6 +218,63 @@ def test_then_follows_nested_files_and_refuses_a_loop():
 def test_statements_drops_what_snowflake_refuses_as_empty():
     got = run_sql.statements("select 1;;\n-- c\nselect 2;\n;\n-- ran x\n-- A B\n", fake_split)
     assert got == "select 1;\nselect 2;", repr(got)
+
+
+KEYS = {"account": "a", "user": "u", "authentication": "externalbrowser", "role": "r", "warehouse": "w", "database": "d", "schema": "s"}
+
+
+def login_calls(creds_text, json_text=None, keepalive=False):
+    """The kwargs run_sql.login (and serve's default connect) passes the connector, or the error text, with CREDS in a temp dir."""
+    got = []
+    mod = types.SimpleNamespace(connect=lambda **kw: got.append(kw) or "conn")
+    saved = {k: sys.modules.get(k) for k in ("snowflake", "snowflake.connector")}
+    sys.modules.update({"snowflake": types.SimpleNamespace(connector=mod), "snowflake.connector": mod})
+    with tempfile.TemporaryDirectory() as d:
+        creds, token, sock = run_sql.CREDS, run_sql.TOKEN, run_sql.socket
+        run_sql.CREDS = os.path.join(d, "credentials_path.txt")
+        try:
+            if json_text is not None:
+                open(os.path.join(d, "c.json"), "w").write(json_text)
+            if creds_text is not None:
+                open(run_sql.CREDS, "w").write(creds_text.replace("<d>", d))
+            try:
+                if keepalive:  # serve's own connect: stop it right after the login, before it listens
+                    run_sql.TOKEN = os.path.join(d, "tok")
+                    run_sql.socket = types.SimpleNamespace(create_server=lambda *a: (_ for _ in ()).throw(KeyboardInterrupt))
+                    try:
+                        run_sql.serve()
+                    except KeyboardInterrupt:
+                        pass
+                else:
+                    run_sql.login()
+            except SystemExit as e:
+                return str(e)
+            return got
+        finally:
+            run_sql.CREDS, run_sql.TOKEN, run_sql.socket = creds, token, sock
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+
+def test_the_credentials_json_is_the_login_with_authenticator_renamed():
+    want = {**{k: v for k, v in KEYS.items() if k != "authentication"}, "authenticator": "externalbrowser"}
+    for quoted in ("<d>/c.json\n", '  "<d>/c.json"  \n'):
+        assert login_calls(quoted, json.dumps(KEYS)) == [want]
+    assert login_calls("<d>/c.json", json.dumps(KEYS), keepalive=True) == [{**want, "client_session_keep_alive": True}]
+
+
+def test_without_the_credentials_file_the_default_connection_is_used():
+    assert login_calls(None) == [{"connection_name": "default"}]
+    assert login_calls(None, keepalive=True) == [{"connection_name": "default", "client_session_keep_alive": True}]
+
+
+def test_a_missing_or_bad_credentials_file_fails_naming_the_path():
+    for text, json_text in (("<d>/nope.json", None), ("<d>/c.json", "{not json SECRETVALUE"), ("<d>/c.json", '["SECRETVALUE"]')):
+        err = login_calls(text, json_text)
+        assert isinstance(err, str) and ("nope.json" if json_text is None else "c.json") in err and "SECRETVALUE" not in err, err
 
 
 if __name__ == "__main__":
