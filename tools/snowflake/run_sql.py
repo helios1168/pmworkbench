@@ -46,7 +46,7 @@ URL = os.path.join(ROOT, "data", "safe", "snowsight_url.txt")
 THEN = re.compile(r"^\s*--\s*then\s+(\S+)\s*$", re.M | re.I)  # --then <path>, -- then, indented, any case
 TOKEN = os.path.join(ROOT, "data", "safe", "sql_session.token")
 CREDS = os.path.join(ROOT, "data", "safe", "credentials_path.txt")  # one line: path of the credentials JSON, left where it is
-PORT = 47821
+PORT = 47822  # td's copy uses 47821: a different port lets both sessions run at once
 QID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 
