@@ -29,11 +29,14 @@ One login a day: `run_sql.py --serve` (tools/sql_session.ps1, in its own termina
 session alive and runs each file F5 sends it on 127.0.0.1:PORT, guarded by a token in data/safe/sql_session.token.  With
 no session running, F5 logs in itself (a browser login each time: the account's ALLOW_ID_TOKEN is false, owner
 2026-11-18).  The session keeps SET variables and temporary tables between runs, as a Snowsight worksheet does.
+A changed run_sql.py (after a git pull) is reloaded before the next run, keeping the login; a change to serve() or send() needs a manual restart.
 """
 from __future__ import annotations
 
 import contextlib
 import csv
+import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -200,31 +203,58 @@ def main(path, conn=None, browser=True):
 
 
 def serve(port=PORT, connect=None):
-    """Log in once and run each file a client sends, in that one session, until stopped (Ctrl+C)."""
+    """Log in once and run each file a client sends, in that one session, until stopped (Ctrl+C).  Before each request a
+    changed run_sql.py (sha256 of its bytes) is loaded afresh and its main() runs on the same connection; a load that
+    fails sends its traceback as the output and the old code stays.  serve() and send() are not reloaded."""
+    # ponytail: only main() and what it calls reload; a change to serve/send/the wire protocol needs a manual restart
+    here, live = os.path.abspath(__file__), main
+    with open(here, "rb") as f:
+        seen = hashlib.sha256(f.read()).hexdigest()  # before the login, which can take minutes: a pull meanwhile reloads
     connect = connect or (lambda: login(client_session_keep_alive=True))
     conn, token = connect(), secrets.token_hex(16)
     os.makedirs(os.path.dirname(TOKEN), exist_ok=True)
     with open(TOKEN, "w") as f:
         f.write(token)
-    with socket.create_server(("127.0.0.1", port)) as srv:
-        print(f"logged in; F5 now runs in this session (port {port}). Ctrl+C stops it.", flush=True)
-        while True:
-            c, _ = srv.accept()
-            with c, c.makefile("rw", encoding="utf-8", newline="\n") as f:
-                req = json.loads(f.readline() or "{}")
-                if req.get("token") != token:
-                    f.write("refused: wrong session token (restart sql_session.ps1)\n")
+    try:
+        with socket.create_server(("127.0.0.1", port)) as srv:
+            srv.settimeout(1)  # Windows never lets Ctrl+C through a blocking accept(): wake up each second to see it
+            print(f"logged in; F5 now runs in this session (port {port}). Ctrl+C stops it.", flush=True)
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
                     continue
-                if conn.is_closed():
-                    conn = connect()
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
+                c.settimeout(None)
+                with c, c.makefile("rw", encoding="utf-8", newline="\n") as f:
+                    req = json.loads(f.readline() or "{}")
+                    if req.get("token") != token:
+                        f.write("refused: wrong session token (restart sql_session.ps1)\n")
+                        continue
+                    if conn.is_closed():
+                        conn = connect()
                     try:
-                        main(req["path"], conn, req.get("browser", True))
-                    except BaseException:
-                        traceback.print_exc(file=buf)
-                f.write(buf.getvalue())
-            print(f"ran {os.path.relpath(req['path'], ROOT)}", flush=True)
+                        with open(here, "rb") as g:
+                            now = hashlib.sha256(g.read()).hexdigest()
+                        if now != seen:
+                            seen = now  # once per change, loaded or not: a broken file is reported once, then the old code runs
+                            spec = importlib.util.spec_from_file_location("_run_sql_live", here)
+                            fresh = importlib.util.module_from_spec(spec)
+                            spec.loader.exec_module(fresh)
+                            live = fresh.main
+                            print("reloaded run_sql.py", flush=True)
+                    except Exception:
+                        f.write(traceback.format_exc())
+                        continue
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        try:
+                            live(req["path"], conn, req.get("browser", True))
+                        except BaseException:
+                            traceback.print_exc(file=buf)
+                    f.write(buf.getvalue())
+                print(f"ran {os.path.relpath(req['path'], ROOT)}", flush=True)
+    except KeyboardInterrupt:
+        print("session stopped", flush=True)
 
 
 def piped(data, runner=None):

@@ -21,7 +21,7 @@ import types
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import run_sql  # noqa: E402
-import atexit, shutil  # noqa: E402
+import atexit, importlib.util, shutil  # noqa: E402
 
 _SCRATCH = tempfile.mkdtemp()  # main() writes _filled.sql, piped() _pipe.sql: both into here, never into the repo's data/safe
 atexit.register(shutil.rmtree, _SCRATCH, True)
@@ -381,3 +381,89 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
     print("ok")
+
+
+def session_copy(d, extra=""):
+    """tools/run_sql.py copied into d/tools (so its ROOT is d), plus extra source, loaded as a module of its own: serve() reads
+    its own file, so the repo's file is never touched."""
+    os.makedirs(os.path.join(d, "tools"))
+    path = os.path.join(d, "tools", "run_sql.py")
+    shutil.copy(os.path.join(ROOT, "tools", "run_sql.py"), path)
+    spec = importlib.util.spec_from_file_location("_copy_run_sql", path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    m.TOKEN = os.path.join(d, "tok")
+    return m, path
+
+
+def test_serve_stops_on_ctrl_c_seen_after_a_timeout_tick():
+    ticks = []
+
+    class Srv:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def settimeout(self, t):
+            ticks.append(("timeout", t))
+
+        def accept(self):
+            ticks.append("accept")
+            if ticks.count("accept") < 3:
+                raise socket.timeout
+            raise KeyboardInterrupt
+
+    with tempfile.TemporaryDirectory() as d:
+        m, _ = session_copy(d)
+        m.socket = types.SimpleNamespace(create_server=lambda *a: Srv(), timeout=socket.timeout)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            m.serve(0, lambda: types.SimpleNamespace(is_closed=lambda: False))  # returns instead of raising
+    assert ticks == [("timeout", 1), "accept", "accept", "accept"], ticks
+    assert buf.getvalue().rstrip().endswith("session stopped"), buf.getvalue()
+
+
+def start_session(m, d, conn):
+    port = free_port()
+    th = threading.Thread(target=m.serve, args=(port, lambda: conn), daemon=True)
+    th.start()
+    for _ in range(100):
+        if os.path.exists(m.TOKEN):
+            break
+        time.sleep(0.02)
+    time.sleep(0.1)
+    q = os.path.join(d, "q.sql")
+    open(q, "w").write("select 1")
+    return port, q
+
+
+def test_a_changed_run_sql_runs_its_new_main_on_the_same_connection_and_says_so_once():
+    with tempfile.TemporaryDirectory() as d:
+        m, path = session_copy(d)
+        conn = types.SimpleNamespace(is_closed=lambda: False, tag="the one login")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            port, q = start_session(m, d, conn)
+            with open(path, "a") as f:
+                f.write("\ndef main(path, conn=None, browser=True):\n    print('NEW', conn.tag, browser)\n")
+            r1, r2 = m.send(q, port, browser=False), m.send(q, port)
+        assert r1 == "NEW the one login False\n" and r2 == "NEW the one login True\n", (r1, r2)
+        assert out.getvalue().count("reloaded run_sql.py") == 1, out.getvalue()
+
+
+def test_a_run_sql_that_does_not_load_returns_its_traceback_and_the_old_code_keeps_running():
+    with tempfile.TemporaryDirectory() as d:
+        m, path = session_copy(d)
+        m.main = lambda path, conn=None, browser=True: print("OLD", conn.tag)
+        conn = types.SimpleNamespace(is_closed=lambda: False, tag="login")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            port, q = start_session(m, d, conn)
+            with open(path, "a") as f:
+                f.write("\ndef main(:\n")
+            r1, r2 = m.send(q, port), m.send(q, port)
+        assert "SyntaxError" in r1 and "OLD" not in r1, r1
+        assert r2 == "OLD login\n", r2
+        assert "reloaded" not in out.getvalue(), out.getvalue()
