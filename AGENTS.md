@@ -6,10 +6,11 @@ SQL and scripts the owner runs on a Windows 11 work machine against the database
 
 ## Data boundary
 
-Nothing with company values leaves the work machine. Only metadata and counts come back, in one long layout: `SECTION, TABLE_NAME, COLUMN_NAME, METRIC, VALUE`.
+Owner, 2026-12-11: "we can't export any actual extracts but profile queries are fine"; the record key is never shared in any form.
 
-- `METRIC` is one of: `data_type`, `is_nullable`, `row_count`, `null_share`, `distinct_count`, `min_date`, `max_date`, `rows_in_month`, `last_altered`.
-- Anything else stays in `data\safe\`. Say which it is, every time: "this one stays on your machine" or "send `data\safe\last.csv`, it is inside the allowlist".
+- What may come back: aggregates only (counts, shares, distinct counts, min / p50 / max, value frequencies, buckets, rows by month) and metadata. Never a row-level extract, never the record key (counts of it only).
+- One result per Run All, long layout `SECTION, ITEM, COLUMN_NAME, METRIC, VALUE`, so it can be checked by eye before sending.
+- Anything else stays in `data\safe\`. Say which it is, every time: "this one stays on your machine" or "send `data\safe\last.csv`".
 - Results reach the agent by email or described in words.
 
 ## Work machine
@@ -31,6 +32,7 @@ SQL files go under `sql/`.
 - The key is gitignored `data\safe\names.csv` (`token,real`); its master copy is in the private repo and reaches the work machine by email. `tools\run_sql.py` fills the tokens, stops on a missing one, and writes the filled query to `data\safe\_filled.sql` for reading.
 - One Run All file ends in one result (parts are temporary tables with the same columns, unioned last).
 - Test on made-up tables in DuckDB first. The database's behaviour is settled only by its docs or the owner, never by DuckDB passing.
+- Tests run on the Mac, not the work machine: `uv run --no-project --python /Users/Shared/sv-ntlee/pm/.venv/bin/python3 --with duckdb python tests/run_all.py` (DuckDB is not in `requirements.txt`, which is the work machine's).
 
 ## Branch
 
