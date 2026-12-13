@@ -1,12 +1,14 @@
 # Saves an Outlook draft (classic Outlook, via COM) with result files attached, for you to review and send by hand. It never sends.
 # Recipient: first non-empty line of data\safe\mail_to.txt (create it once). Only files under data\safe\ may be attached.
 # From the repo root (or F7 in Helix):  .\tools\draft_mail.ps1 [-Path a.csv,b.csv] [-Show]
+# Always exits 0 and writes only to stdout, for the same reason as tools/run_sql.py: Helix's :sh hides the output of a failing command.
 param(
     [string[]]$Path = @('data\safe\last.csv'),
     [switch]$Show   # open the draft window; default just saves to Drafts
 )
 $ErrorActionPreference = 'Stop'
-function Fail($msg) { Write-Host "ERROR: $msg"; exit 1 }
+function Fail($msg) { Write-Output "ERROR: $msg"; exit 0 }
+trap { Fail $_.Exception.Message }   # any other terminating error (ErrorActionPreference Stop) also prints and exits 0
 
 $root = Split-Path -Parent $PSScriptRoot
 $safe = [IO.Path]::GetFullPath((Join-Path $root 'data\safe')).TrimEnd('\') + '\'
