@@ -1,0 +1,5 @@
+# One session, in this order; each file's last result goes in the zip.
+sql/11_master_v3.sql
+sql/06_null_band_rows.sql
+sql/12_v3_checks.sql
+sql/13_eda.sql

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import types
+import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -323,6 +324,96 @@ def test_a_missing_or_bad_credentials_file_fails_naming_the_path():
         assert isinstance(err, str) and ("nope.json" if json_text is None else "c.json") in err and "SECRETVALUE" not in err, err
 
 
+def run_batch(batch_text, files, scripts, via=None):
+    """(exit code, output, {zip member: text}, zip name, last.csv exists, SQL each file sent) for a batch file run through
+    main() on a fake database; scripts[i] is what file i's statements return (rows, None or Err), in a temp dir."""
+    sent, it = [], iter(scripts)
+
+    def stream(f):
+        sent.append(f.getvalue())
+        for r in next(it):
+            if r is Err:
+                raise Err("SQL compilation error: bad")
+            yield types.SimpleNamespace(description=[("X",), ("Y",)] if r is not None else None, fetchall=lambda r=r: r,
+                                        sfqid="00000000-0000-0000-0000-000000000000")
+    conn = types.SimpleNamespace(execute_stream=stream)
+    mod = types.SimpleNamespace(connect=lambda **kw: contextlib.nullcontext(conn), errors=types.SimpleNamespace(Error=Err))
+    saved = {k: sys.modules.get(k) for k in ("snowflake", "snowflake.connector", "snowflake.connector.util_text")}
+    sys.modules.update({"snowflake": types.SimpleNamespace(connector=mod), "snowflake.connector": mod,
+                        "snowflake.connector.util_text": types.SimpleNamespace(split_statements=fake_split)})
+    old = run_sql.ROOT, run_sql.OUT, run_sql.URL, run_sql.CREDS
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            run_sql.ROOT = d
+            run_sql.OUT, run_sql.URL, run_sql.CREDS = os.path.join(d, "data", "safe", "last.csv"), os.path.join(d, "none.txt"), os.path.join(d, "none2.txt")
+            os.makedirs(os.path.join(d, "batches"))
+            os.makedirs(os.path.join(d, "sql"))
+            for rel, text in files.items():
+                open(os.path.join(d, rel), "w").write(text)
+            bpath = os.path.join(d, "batches", "b.txt")
+            open(bpath, "w").write(batch_text)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = run_sql.main(bpath)
+            safe = os.path.join(d, "data", "safe")
+            zips = [f for f in os.listdir(safe) if f.endswith(".zip")] if os.path.isdir(safe) else []
+            members = {}
+            if zips:
+                with zipfile.ZipFile(os.path.join(safe, zips[0])) as z:
+                    members = {n: z.read(n).decode("utf-8") for n in z.namelist()}
+            out = buf.getvalue().replace(d, "<d>")
+            last = os.path.exists(run_sql.OUT)
+    finally:
+        run_sql.ROOT, run_sql.OUT, run_sql.URL, run_sql.CREDS = old
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    return code, out, members, (zips[0] if zips else None), last, sent
+
+
+def test_a_batch_of_two_files_makes_one_zip_with_two_csvs_and_a_manifest():
+    code, out, m, zname, last, sent = run_batch("sql/a.sql\nsql/b.sql\n", {"sql/a.sql": "select 1", "sql/b.sql": "select 2"},
+                                                [[[(1, "x")]], [[(1, "x"), (2, "y")], None]])
+    assert code == 0 and sorted(m) == ["01_a.csv", "02_b.csv", "manifest.csv"], sorted(m)
+    assert m["01_a.csv"].splitlines() == ["X,Y", "1,x"], m["01_a.csv"]
+    assert [r[:4] for r in csv.reader(io.StringIO(m["manifest.csv"]))][0:1] == [["order", "sql_path", "status", "rows"]]
+    rows = list(csv.reader(io.StringIO(m["manifest.csv"])))
+    assert [r[:4] for r in rows[1:]] == [["1", "sql/a.sql", "ok", "1"], ["2", "sql/b.sql", "ok", "2"]], rows
+    assert rows[0][4] == "seconds" and float(rows[1][4]) >= 0
+    import re as _re
+    assert _re.fullmatch(r"b_\d{8}_\d{4}\.zip", zname), zname
+    lines = out.splitlines()
+    assert lines[1] == os.path.join("<d>", "data", "safe", zname), lines  # the full path of the one zip
+    assert "01 ok" in out and "02 ok" in out and lines[-1] == "Upload this one file."
+    assert not last  # last.csv is a single-file thing
+    assert sent == ["select 1", "select 2"], sent
+
+
+def test_a_failing_file_writes_error_txt_and_the_next_file_still_runs():
+    code, out, m, _, _, sent = run_batch("sql/a.sql\nsql/gone.sql\nsql/b.sql\nsql/c.sql\n",
+                                         {"sql/a.sql": "select 1", "sql/b.sql": "select 2", "sql/c.sql": "select 3"},
+                                         [[Err], [[(5, "z")]], [None]])
+    assert "01_a_ERROR.txt" in m and "bad" in m["01_a_ERROR.txt"] and "01_a.csv" not in m
+    assert "02_gone_ERROR.txt" in m and "gone.sql" in m["02_gone_ERROR.txt"]
+    assert m["03_b.csv"].splitlines() == ["X,Y", "5,z"]
+    rows = list(csv.reader(io.StringIO(m["manifest.csv"])))
+    assert [r[2] for r in rows[1:]] == ["error", "error", "ok", "no_result"], rows
+    assert sent == ["select 1", "select 2", "select 3"], sent  # the missing file never reached the database
+
+
+def test_batch_comments_and_blank_lines_are_ignored():
+    assert run_sql.batch_files("# top\n\n  sql/a.sql  \n   # indented comment\r\nsql/b.sql\r\n\n") == ["sql/a.sql", "sql/b.sql"]
+    code, out, m, zname, _, sent = run_batch("# only a comment\n\n", {}, [])
+    assert code == 0 and zname is None and "nothing to run" in out
+
+
+def test_a_single_sql_file_still_writes_last_csv_and_no_zip():
+    code, out, rows = run([[(1,)], [(2,)]])
+    assert code == 0 and rows == [["X"], ["2"]] and "ran " in out and ".zip" not in out
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
@@ -414,3 +505,34 @@ def test_a_run_sql_that_does_not_load_returns_its_traceback_and_the_old_code_kee
         assert "SyntaxError" in r1 and "OLD" not in r1, r1
         assert r2 == "OLD login\n", r2
         assert "reloaded" not in out.getvalue(), out.getvalue()
+
+
+def test_the_session_runs_a_batch_file_in_its_one_login_without_a_restart():
+    with tempfile.TemporaryDirectory() as d:
+        m, path = session_copy(d)
+        os.makedirs(os.path.join(d, "sql"))
+        open(os.path.join(d, "sql", "a.sql"), "w").write("select 1")
+        b = os.path.join(d, "b.txt")
+        open(b, "w").write("sql/a.sql\n")
+        conn = types.SimpleNamespace(is_closed=lambda: False,
+                                     execute_stream=lambda f: iter([types.SimpleNamespace(description=[("X",)], fetchall=lambda: [(1,)], sfqid="q")]))
+        mod = types.SimpleNamespace(errors=types.SimpleNamespace(Error=Err))
+        saved = {k: sys.modules.get(k) for k in ("snowflake", "snowflake.connector", "snowflake.connector.util_text")}
+        sys.modules.update({"snowflake": types.SimpleNamespace(connector=mod), "snowflake.connector": mod,
+                            "snowflake.connector.util_text": types.SimpleNamespace(split_statements=fake_split)})
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                port, _ = start_session(m, d, conn)
+                with open(path, "a") as f:
+                    f.write("\n# a pulled change: the session reloads this file before the batch runs\n")
+                r = m.send(b, port)
+            assert "reloaded run_sql.py" in out.getvalue()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        zips = os.listdir(os.path.join(d, "data", "safe"))
+        assert len(zips) == 1 and zips[0].startswith("b_") and zips[0] in r and r.rstrip().endswith("Upload this one file."), (zips, r)

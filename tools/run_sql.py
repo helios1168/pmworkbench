@@ -24,6 +24,11 @@ session alive and runs each file F5 sends it on 127.0.0.1:PORT, guarded by a tok
 no session running, F5 logs in itself (a browser login each time: the account's ALLOW_ID_TOKEN is false, owner
 2026-11-18).  The session keeps SET variables and temporary tables between runs, as a Snowsight worksheet does.
 A changed run_sql.py (after a git pull) is reloaded before the next run, keeping the login; a change to serve() or send() needs a manual restart.
+
+Batches: a `.txt` file (batches/<name>.txt) lists repo-relative .sql paths, one per line, blank lines and `#` lines ignored.
+`run_sql.py batches\\x.txt` (F5 on it, or through the session) runs each in order in one session and writes
+data/safe/<name>_<yyyymmdd_HHMM>.zip: <NN>_<sql stem>.csv (the file's last result, as last.csv), or <NN>_<sql stem>_ERROR.txt
+when it failed (the batch goes on), and manifest.csv (order, sql path, status, rows, seconds).  last.csv is not touched.
 """
 from __future__ import annotations
 
@@ -41,6 +46,7 @@ import sys
 import time
 import traceback
 import webbrowser
+import zipfile
 
 ROWS = 50
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -112,8 +118,63 @@ def snapshot(cols, rows, n_stmt, secs):
             f"\n\n{len(df)} rows x {len(cols)} columns{more}. {n_stmt} statements in {secs:.0f} s. All rows: data/safe/last.csv")
 
 
+def batch_files(text):
+    """The repo-relative SQL paths a batch file lists: one per line, blank lines and `#` lines ignored."""
+    return [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+
+
+def batch(path, conn=None):
+    """Run each SQL file the batch file lists, in order, in one session; zip each file's last result with a manifest."""
+    import snowflake.connector
+    from snowflake.connector.util_text import split_statements
+    print(f"ran {os.path.relpath(path, ROOT)}")
+    with open(path, encoding="utf-8-sig") as f:
+        files = batch_files(f.read())
+    if not files:
+        print("nothing to run: the batch lists no .sql files (one repo-relative path per line, # for comments)")
+        return 0
+    stem, stamp = os.path.splitext(os.path.basename(path))[0], time.strftime("%Y%m%d_%H%M")
+    zpath = os.path.join(os.path.dirname(OUT), f"{stem}_{stamp}.zip")
+    os.makedirs(os.path.dirname(zpath), exist_ok=True)
+    manifest, lines = [["order", "sql_path", "status", "rows", "seconds"]], []
+    with (contextlib.nullcontext(conn) if conn else login()) as conn, zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        for i, rel in enumerate(files, 1):
+            name, t, n, last, status, rows = f"{i:02d}_{os.path.splitext(os.path.basename(rel))[0]}", time.time(), 0, None, "ok", 0
+            try:
+                with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+                    sql = with_then(f.read())
+                for cur in conn.execute_stream(io.StringIO(statements(sql, split_statements))):
+                    n += 1
+                    if cur.description:
+                        last = ([d[0] for d in cur.description], cur.fetchall())
+                if last is None:
+                    status = "no_result"  # ran, nothing came back: no CSV
+                else:
+                    buf = io.StringIO(newline="")
+                    w = csv.writer(buf)
+                    w.writerow(last[0])
+                    w.writerows(last[1])
+                    z.writestr(f"{name}.csv", buf.getvalue().encode("utf-8"))
+                    rows = len(last[1])
+            except (snowflake.connector.errors.Error, OSError, SystemExit) as e:  # the batch goes on after a failed file
+                status = "error"
+                z.writestr(f"{name}_ERROR.txt", f"ERROR in statement {n + 1} ({n} ran) of {rel}:\n{e}\n".encode("utf-8"))
+            secs = time.time() - t
+            manifest.append([i, rel, status, rows, f"{secs:.1f}"])
+            lines.append(f"{i:02d} {status:<9} {rows:>9} rows  {rel}")
+        buf = io.StringIO(newline="")
+        csv.writer(buf).writerows(manifest)
+        z.writestr("manifest.csv", buf.getvalue().encode("utf-8"))
+    print(zpath)
+    print("\n".join(lines))
+    print("Upload this one file.")
+    return 0
+
+
 def main(path, conn=None, browser=True):
     import snowflake.connector
+    if path.lower().endswith(".txt"):
+        return batch(path, conn)
     print(f"ran {os.path.relpath(path, ROOT)}")
     with open(path, encoding="utf-8") as f:
         sql = f.read()
