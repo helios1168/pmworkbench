@@ -6,7 +6,7 @@ Default path data/safe/last.csv (repo-relative).  Without --send it only preview
 file the full path, size, data rows (.csv) and last write time.  With --send the same guards run, then the files go as
 attachments; the body is the preview, nothing from inside the files.  Review the preview before sending.
 
-Settings are tokens in data/safe/names.csv (read by run_sql.names): {{V18}} SMTP host, {{V19}} from, {{V20}} to.  Port 25,
+Settings are three lines in data/safe/mail.txt (gitignored): host=<SMTP host>, from=<from address>, to=<to address>.  Port 25,
 STARTTLS when the server offers it, no login.  Guards, all before any network: each file exists, is not empty, lies under
 data/safe/, is at most 10 MB, and all together at most 20 MB.
 
@@ -26,19 +26,22 @@ import run_sql  # same folder: python puts the script's folder on sys.path
 
 PORT = 25
 MAX_FILE, MAX_ALL = 10 * 1024 * 1024, 20 * 1024 * 1024
-HOST, FROM, TO = "V18", "V19", "V20"
 
 
-def settings(names_path):
-    """(host, from, to) from names.csv, or raises ValueError naming the missing token and the file."""
-    real = run_sql.names(names_path)
-    got = []
-    for tok in (HOST, FROM, TO):
-        if not real.get(tok):
-            raise ValueError(f"no row in {names_path} for {{{{{tok}}}}} (SMTP host V18, from address V19, to address V20). "
-                             "Update it from the latest email.")
-        got.append(real[tok].strip())
-    return tuple(got)
+def settings(path):
+    """(host, from, to) from the three `key=value` lines of mail.txt, or raises ValueError naming the file and the key."""
+    if not os.path.isfile(path):
+        raise ValueError(f"{path} not found; it needs three lines: host=..., from=..., to=...")
+    got = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            k, sep, v = line.partition("=")
+            if sep:
+                got[k.strip().lower()] = v.strip()
+    for k in ("host", "from", "to"):
+        if not got.get(k):
+            raise ValueError(f"no {k}=... line in {path} (it needs host=..., from=..., to=...).")
+    return got["host"], got["from"], got["to"]
 
 
 def collect(paths, root):
@@ -84,16 +87,16 @@ def build(frm, to, subject, body, files):
     return msg
 
 
-def main(argv, root=None, names_path=None, now=None):
+def main(argv, root=None, mail_path=None, now=None):
     """Prints the preview, or sends and prints the result.  Returns nothing; every failure is an `ERROR: ...` line."""
     root = root or run_sql.ROOT
-    names_path = names_path or os.path.join(root, "data", "safe", "names.csv")
+    mail_path = mail_path or os.path.join(root, "data", "safe", "mail.txt")
     ap = argparse.ArgumentParser(prog="send_mail.py")
     ap.add_argument("paths", nargs="*", default=[os.path.join("data", "safe", "last.csv")])
     ap.add_argument("--send", action="store_true")
     args = ap.parse_args(argv)
     try:
-        host, frm, to = settings(names_path)
+        host, frm, to = settings(mail_path)
         files = collect(args.paths, root)
     except ValueError as e:
         print(f"ERROR: {e}")

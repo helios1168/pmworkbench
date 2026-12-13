@@ -1,7 +1,7 @@
 """
 test_followups.py -- `sql/03_followups.sql` on made-up tables in DuckDB.
 
-Same method as test_master_checks.py (fake names map through tools/run_sql.py's fill, statement by statement, the last
+Same method as test_master_checks.py (real names swapped for fake ones by M.to_fake, statement by statement, the last
 result checked against values worked by hand from the small tables below; the shims and stubs are described there, plus
 DATEADD('day', n, d) -> ADD_DAYS(n, d), a macro). Run: `uvx --with duckdb python tests/run_all.py`.
 
@@ -20,11 +20,9 @@ named *_disclosure_* / *_budget_* run the file as written (minimum 10) on bigger
 """
 from __future__ import annotations
 
-import csv
 import os
 import re
 import sys
-import tempfile
 from datetime import date, datetime, timedelta
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -39,9 +37,9 @@ D = date
 
 FAKE = dict(M.FAKE)
 FAKE.update({
-    "C075": "tx_tran", "C076": "tx_dist", "C077": "tx_st1", "C078": "tx_st2", "C079": "tx_cls", "C080": "tx_f1099",
-    "C081": "tx_comp", "C082": "tx_old", "C083": "tx_surr", "C084": "tx_wdl",
-    "C085": "rt_consl_d", "C086": "rt_guar_d", "C087": "rt_pband", "C088": "tx_proc", "C089": "tx_bal",
+    "DSHIR_TRAN_CODE": "tx_tran", "DSHIR_DISTRIBUTION_CODE": "tx_dist", "DSHIR_STATUS1": "tx_st1", "DSHIR_STATUS2": "tx_st2", "DSHIR_CLASS": "tx_cls", "DSHIR_1099_FORM_CODE": "tx_f1099",
+    "DSHIR_COMPETITOR_CODE": "tx_comp", "DSHIR_ANN_OLD_POL_NUMB": "tx_old", "DSHIR_PRN_SURR_CHRG": "tx_surr", "DSHIR_PRN_WTHDRWL": "tx_wdl",
+    "DSPER_PROJ_CONSLD_DATE": "rt_consl_d", "DSPER_PROJ_GUAR_DATE": "rt_guar_d", "DSPER_PROJ_PREM_BAND": "rt_pband", "DSHIR_PROCESS_DATE": "tx_proc", "DSHIR_ACCUM_VAL_AFT": "tx_bal",
 })
 
 # ---- made-up source data ------------------------------------------------------------------------------------------
@@ -202,7 +200,7 @@ def build(duck):
 
 
 def run(sql_text, names_map, extra=None, min_n=1, pull=None):
-    """(names, types, rows) of the file's last statement; the tokens are filled from names_map. extra(duck) adds made-up
+    """(names, types, rows) of the file's last statement; the real names are swapped for names_map's fake ones. extra(duck) adds made-up
     rows after the shared fixture; min_n replaces the disclosure minimum (the file says 10); pull the pull date."""
     import duckdb
 
@@ -210,14 +208,7 @@ def run(sql_text, names_map, extra=None, min_n=1, pull=None):
     sql_text = sql_text.replace("10 AS MIN_N", f"{min_n} AS MIN_N")
     if pull:
         sql_text = sql_text.replace("'2026-12-11'", f"'{pull}'")
-    with tempfile.TemporaryDirectory() as d:
-        names = os.path.join(d, "names.csv")
-        with open(names, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["token", "real"])
-            w.writerows(names_map.items())
-        sql, err = run_sql.fill(sql_text, names)
-    assert err is None, err
+    sql = M.to_fake(sql_text, names_map)
     sql = re.sub(r"DATEADD\(\s*'day'\s*,", "ADD_DAYS(", sql)  # shim
     duck = duckdb.connect()
     M.shim(duck)
@@ -474,7 +465,7 @@ def test_b_the_consolidated_item_link_is_text_and_malformed_ones_are_counted():
     check(t, "init_rows", {"link_ok": 7, "link_blank": 1, "link_nonnumeric": 1, "link_null": 0}, "rt_consld")
     check(t, "follow_rows", {"link_ok": 2, "link_blank": 1, "link_nonnumeric": 1, "link_null": 4}, "rt_consld")
     body = open(SQL_FILE, encoding="utf-8").read()
-    assert "TRY_TO_NUMBER({{C048}}" in body and body.count("{{C048}}") == 3, "the link is normalised once"
+    assert "TRY_TO_NUMBER(DSPER_PROJ_CONSLD_ITEM" in body and body.count("DSPER_PROJ_CONSLD_ITEM") == 3, "the link is normalised once"
 
 
 def test_b_tied_initial_rows_are_kept_and_reported_apart_from_follow_on_duplicates():
@@ -783,16 +774,3 @@ def test_the_pull_date_is_one_literal_at_the_top():
     assert body.count("2026-12-11") == 1, "the pull date is written once"
     assert M.split(body)[0].startswith("CREATE OR REPLACE TEMPORARY TABLE tmp3_param AS")
     assert "CAST('2026-12-11' AS DATE) AS PULL_DATE" in M.split(body)[0]
-
-
-def test_every_token_in_sql_files_has_the_token_shape():
-    for f in sorted(os.listdir(os.path.join(ROOT, "sql"))):
-        for t in run_sql.FIND.findall(open(os.path.join(ROOT, "sql", f), encoding="utf-8").read()):
-            assert run_sql.KIND.match(t), (f, t)
-
-
-def test_new_tokens_continue_the_series_and_are_all_in_the_fake_map():
-    toks = set(run_sql.FIND.findall(open(SQL_FILE, encoding="utf-8").read()))
-    new = {t for t in toks if t not in M.FAKE}
-    assert new == {f"C{i:03d}" for i in range(75, 90)}, sorted(new)
-    assert not (toks - set(FAKE)), toks - set(FAKE)

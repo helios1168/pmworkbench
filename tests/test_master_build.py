@@ -1,7 +1,7 @@
 """
 test_master_build.py -- `sql/10_master_build.sql` on made-up tables in DuckDB.
 
-Same method as test_followups.py (fake names map through tools/run_sql.py's fill, the file run statement by statement;
+Same method as test_followups.py (real names swapped for fake ones by M.to_fake, the file run statement by statement;
 shims: TRY_TO_DATE, DATEADD(YEAR / 'day'), TRY_TO_NUMBER, as there). Extra shims for this file:
   - USE ROLE / WAREHOUSE / DATABASE: SHIM, the statements are dropped (DuckDB has no such statements).
   - ASOF JOIN ... MATCH_CONDITION (x) ON k: SHIM, rewritten to DuckDB's ASOF LEFT JOIN ... ON k AND x.
@@ -16,17 +16,14 @@ several rows; the depth cap of 10 bounds it).
 """
 from __future__ import annotations
 
-import csv
 import os
 import re
 import sys
-import tempfile
 from datetime import date
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-import run_sql  # noqa: E402
 import test_master_checks as M  # noqa: E402
 import test_followups as F  # noqa: E402  (module import: its test_* functions are not re-run from here)
 
@@ -35,15 +32,12 @@ D = date
 
 FAKE = dict(F.FAKE)
 FAKE.update({
-    "D02": "FDB_C", "T09": "FDB_C.FSCH_C.T_V2", "T10": "FDB_C.FSCH_C.T_ASSET",
-    "V21": "%GI%", "V22": "%GL%", "V23": "GY", "V24": "GN", "V25": "ROLE_X", "V26": "WH_X",
-    "C090": "gmwb", "C091": "glwb_d", "C092": "as_snap", "C093": "as_cash", "C094": "dt_sys", "C095": "dt_age",
-    "C096": "dt_state", "C097": "dt_dob", "C098": "pl_title", "C099": "m_rate_fh", "C100": "m_hops",
-    "C101": "m_hop_used", "C102": "m_noflag", "C103": "m_feed", "C104": "m_t_date", "C105": "m_t_tran",
-    "C106": "m_t_dist", "C107": "m_t_bal", "C108": "m_inforce",
+    "SSDB_PROD": "FDB_C", "SSDB_PROD.LR_STRATEGY.nl_scratch_v2": "FDB_C.FSCH_C.T_V2", "LIFE_PROD.LIF_MURKYLAKE.ASSET_INFO": "FDB_C.FSCH_C.T_ASSET",
+    "GMWB_OPT_DESC": "gmwb", "GLWB_AVAIL_DATE": "glwb_d", "RESERVE_VALUATION_DTE": "as_snap", "TOTAL_CASH_VALUE": "as_cash", "DSMAR_SYSTEM_ID": "dt_sys", "DSMAR_ISSUE_AGE": "dt_age",
+    "DSMAR_STATE": "dt_state", "DSMAR_DATE_OF_BIRTH": "dt_dob", "DSPLR_PLAN_TITLE": "pl_title", "POLICY_RENEWAL_CREDITING_RATE_FIRST_HOP": "m_rate_fh", "RENEWAL_CHAIN_HOPS": "m_hops",
+    "RENEWAL_HOP_USED": "m_hop_used", "RENEWAL_NO_OOS_ROW_FLAG": "m_noflag", "TRANSACTION_FEED_DATE": "m_feed", "FIRST_TERMINATION_ON_OR_AFTER_OOS_DATE": "m_t_date", "FIRST_TERMINATION_ON_OR_AFTER_OOS_TRAN_CODE": "m_t_tran",
+    "FIRST_TERMINATION_ON_OR_AFTER_OOS_DIST_CODE": "m_t_dist", "FIRST_TERMINATION_ON_OR_AFTER_OOS_ACCUM_VAL_AFT": "m_t_bal", "IN_FORCE_AT_OOS": "m_inforce",
 })
-# band minimums of the fake map (V11 -> 0 in the file, V14 = 300, V16 = 400); the first build's U minimum was V12 = 200
-assert FAKE["V11"] == "B2" and FAKE["V14"] == "300" and FAKE["V16"] == "400" and FAKE["V12"] == "200"
 
 KEYS = [f"V{i:07d}" for i in range(1, 13)]
 K = dict(zip(["U1", "U2", "U3", "U4", "O1", "E1", "N1", "D1", "T1", "C1", "C2", "C3"], KEYS))
@@ -130,23 +124,11 @@ def build(duck, reverse=False):
     make("FDB_C.FSCH_C.T_MASTER", [("key_a", S), ("m_bal", "DOUBLE")], [("SENTINEL", 1.0)])
 
 
-def fill(sql_text):
-    with tempfile.TemporaryDirectory() as d:
-        names = os.path.join(d, "names.csv")
-        with open(names, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["token", "real"])
-            w.writerows(FAKE.items())
-        sql, err = run_sql.fill(sql_text, names)
-    assert err is None, err
-    return sql
-
-
 def run(extra=None, reverse=False):
     """(duck, final result rows, v2 table rows as dicts) after the file ran on the made-up tables."""
     import duckdb
 
-    sql = fill(open(SQL_FILE, encoding="utf-8").read())
+    sql = M.to_fake(open(SQL_FILE, encoding="utf-8").read(), FAKE)
     sql = re.sub(r"DATEADD\(\s*YEAR\s*,", "ADD_YEARS(", sql)  # shim
     sql = re.sub(r"DATEADD\(\s*'day'\s*,", "ADD_DAYS(", sql)  # shim
     sql = sql.replace("ASOF JOIN", "ASOF LEFT JOIN")  # shim
@@ -189,7 +171,7 @@ def test_band_fix_keeps_a_small_deposit_unit_and_picks_the_highest_band():
     assert row("U1")["m_band"] == "B2" and row("O1")["m_band"] == "B3" and row("O1")["min_amt"] == 300
     assert row("E1")["m_band"] == "B4" and row("E1")["min_amt"] == 400  # qualifies for all three, highest kept
     text = open(SQL_FILE, encoding="utf-8").read()
-    assert "{{V09}}" not in text and "{{V10}}" not in text and "{{V12}}" not in text, "removed / old minimums are gone"
+    assert not re.search(r"THEN (25000|50000)\b", text), "removed / old minimums are gone"
 
 
 def test_follow_on_rows_never_join_as_initial_rates():
@@ -346,14 +328,14 @@ def test_v2_never_touches_the_first_builds_table():
     duck = base()[0]
     assert duck.execute("SELECT key_a, m_bal FROM FDB_C.FSCH_C.T_MASTER").fetchall() == [("SENTINEL", 1.0)]
     text = open(SQL_FILE, encoding="utf-8").read()
-    assert "{{T07}}" not in text, "the file never names the first build's table"
+    assert not re.search(r"nl_scratch\b", re.sub(r"--.*", "", text)), "the file never names the first build's table"
     body = F.body_of(SQL_FILE)
     stmts = M.split(body)
     perm = [s for s in stmts if re.match(r"CREATE OR REPLACE TABLE", s)]
-    assert len(perm) == 1 and perm[0].startswith("CREATE OR REPLACE TABLE {{T09}} AS"), perm[0][:80]
+    assert len(perm) == 1 and perm[0].startswith("CREATE OR REPLACE TABLE SSDB_PROD.LR_STRATEGY.nl_scratch_v2 AS"), perm[0][:80]
     assert not re.search(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|MERGE|GRANT)\b", body, re.I)
     assert all(re.match(r"(USE|CREATE OR REPLACE TEMPORARY TABLE tmp10_\w+ AS|CREATE OR REPLACE TABLE|SELECT)\b", s) for s in stmts)
-    assert FAKE["T09"] != FAKE["T07"]
+    assert FAKE["SSDB_PROD.LR_STRATEGY.nl_scratch_v2"] != FAKE["SSDB_PROD.LR_STRATEGY.nl_scratch"]
 
 
 def test_the_result_is_five_text_columns_with_counts_and_dates_only():
@@ -366,11 +348,3 @@ def test_the_result_is_five_text_columns_with_counts_and_dates_only():
     cells = {c for r in rows for c in r}
     assert not (cells & set(KEYS)), "no key value comes back"
     assert len(rows) == 4
-
-
-def test_every_token_has_the_token_shape_and_is_in_the_fake_map():
-    toks = set(run_sql.FIND.findall(open(SQL_FILE, encoding="utf-8").read()))
-    assert all(run_sql.KIND.match(t) for t in toks)
-    assert not (toks - set(FAKE)), toks - set(FAKE)
-    new = {t for t in toks if t not in F.FAKE}
-    assert new == ({f"C{i:03d}" for i in range(90, 109)} | {"T09", "T10", "D02"} | {f"V{i}" for i in range(21, 27)}), sorted(new)

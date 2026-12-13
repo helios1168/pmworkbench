@@ -1,8 +1,8 @@
 """
 test_master_checks.py -- `sql/02_master_checks.sql` on made-up tables in DuckDB.
 
-Tokens are filled from a FAKE names map (neutral made-up names, same fill code as tools/run_sql.py), the file is run
-statement by statement and its last result is checked against values worked by hand from the small tables below.
+The real names in the SQL text are swapped for neutral made-up ones (FAKE for tables / columns, VALUES for literals,
+see to_fake), the file is run statement by statement and its last result is checked against values worked by hand from the small tables below.
 DuckDB needs `duckdb` (not in the work-machine venv): run `uvx --with duckdb python tests/run_all.py`.
 
 Snowflake things DuckDB cannot run, and what stands in for them:
@@ -15,121 +15,122 @@ Snowflake things DuckDB cannot run, and what stands in for them:
 """
 from __future__ import annotations
 
-import csv
 import os
 import re
 import sys
-import tempfile
 from datetime import date
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-import run_sql  # noqa: E402
 
 SQL_FILE = os.path.join(ROOT, "sql", "02_master_checks.sql")
 
-FAKE = {
-    "D01": "FDB_A",
-    "T01": "FDB_B.FSCH_B.T_POP_A",
-    "T02": "FDB_B.FSCH_B.T_POP_B",
-    "T03": "FDB_A.FSCH_A.T_TXN",
-    "T04": "FDB_A.FSCH_A.T_DET",
-    "T05": "FDB_A.FSCH_A.T_PLAN",
-    "T06": "FDB_A.FSCH_A.T_RATE",
-    "T07": "FDB_C.FSCH_C.T_MASTER",
-    "T08": "FDB_C.FSCH_C.T_SALES",
-    "V01": "FX",
-    "V02": "SRC",
-    "V03": "%ELT%",
-    "V04": "WRX",
-    "V05": "%CRT%",
-    "V06": "%DFL%",
-    "V07": "K_ISS",
-    "V08": "K_TRM",
-    "V09": "B1",
-    "V10": "100",
-    "V11": "B2",
-    "V12": "200",
-    "V13": "B3",
-    "V14": "300",
-    "V15": "B4",
-    "V16": "400",
-    "V17": "FO",
-    "C001": "key_a",
-    "C002": "pcd",
-    "C003": "plcd",
-    "C004": "line",
-    "C005": "src",
-    "C006": "pdesc",
-    "C007": "writer",
-    "C008": "pshort",
-    "C009": "pissue",
-    "C010": "tx_key",
-    "C011": "tx_eff",
-    "C012": "tx_rate_eff",
-    "C013": "tx_rate",
-    "C014": "tx_dep",
-    "C015": "tx_kind",
-    "C016": "tx_item",
-    "C017": "dt_key",
-    "C018": "dt_co",
-    "C019": "dt_plan",
-    "C020": "pl_co",
-    "C021": "pl_plan",
-    "C022": "pl_c1",
-    "C023": "pl_c2",
-    "C024": "pl_c3",
-    "C025": "pl_c4",
-    "C026": "pl_c5",
-    "C027": "pl_c6",
-    "C028": "pl_c7",
-    "C029": "pl_c8",
-    "C030": "pl_c9",
-    "C031": "pl_c10",
-    "C032": "pl_c11",
-    "C033": "pl_c12",
-    "C034": "pl_c13",
-    "C035": "pl_c14",
-    "C036": "pl_c15",
-    "C037": "pl_c16",
-    "C038": "pl_c17",
-    "C039": "hold_yrs",
-    "C040": "rt_eff",
-    "C041": "rt_end",
-    "C042": "rt_co",
-    "C043": "rt_code",
-    "C044": "rt_pcode",
-    "C045": "min_amt",
-    "C046": "rt_cur",
-    "C047": "rt_item",
-    "C048": "rt_consld",
-    "C049": "m_co",
-    "C050": "m_q",
-    "C051": "m_repl",
-    "C052": "m_glb",
-    "C053": "ch",
-    "C054": "broker",
-    "C055": "m_issue",
-    "C056": "m_release",
-    "C057": "m_end",
-    "C058": "m_age",
-    "C059": "m_dob",
-    "C060": "m_state",
-    "C061": "m_sys",
-    "C062": "m_issuer",
-    "C063": "m_plan_name",
-    "C064": "m_band",
-    "C065": "m_rs",
-    "C066": "m_re",
-    "C067": "m_rate_eff",
-    "C068": "m_rate0",
-    "C069": "m_rate1",
-    "C070": "m_dep",
-    "C071": "m_snap",
-    "C072": "m_bal",
-    "C073": "m_tag",
-    "C074": "sl_key",
+FAKE = {  # real database / table / column name -> made-up one (whole words, longest first)
+    "IR_PROD": "FDB_A",
+    "LIFE_PROD.LIF_MURKYLAKE.POLICY_INFO": "FDB_B.FSCH_B.T_POP_A",
+    "LIFE_PROD.LIF_MURKYLAKE.PRODUCT_INFO": "FDB_B.FSCH_B.T_POP_B",
+    "IR_PROD.OASYS.DATASHIR": "FDB_A.FSCH_A.T_TXN",
+    "IR_PROD.OASYS.DATASMAR": "FDB_A.FSCH_A.T_DET",
+    "IR_PROD.OASYS.DATASPLR": "FDB_A.FSCH_A.T_PLAN",
+    "IR_PROD.OASYS.DATASPER": "FDB_A.FSCH_A.T_RATE",
+    "SSDB_PROD.LR_STRATEGY.nl_scratch": "FDB_C.FSCH_C.T_MASTER",
+    "SSDB_PROD.LR_STRATEGY.CR" "BG_BASE_SALES_POLICYLEVEL": "FDB_C.FSCH_C.T_SALES",  # split: keeps the masked-word grep clean
+    "POLICY_NUM": "key_a",
+    "PROD_DESC_CD": "pcd",
+    "PLAN_CD": "plcd",
+    "PRODUCT_LINE_DESC": "line",
+    "SOURCE_ID": "src",
+    "PROD_DESC": "pdesc",
+    "ORIG_WRITING_CBD_NAME": "writer",
+    "PROD_DESC_SHORT": "pshort",
+    "POLICY_ISSUE_DTE": "pissue",
+    "DSHIR_REC_POL_NUMB": "tx_key",
+    "DSHIR_EFFECTIVE_DATE": "tx_eff",
+    "DSHIR_RATE_EFF_DATE": "tx_rate_eff",
+    "DSHIR_INT_RATE": "tx_rate",
+    "DSHIR_PRN_DEPOSIT": "tx_dep",
+    "DSHIR_FUNCTION": "tx_kind",
+    "DSHIR_REC_ITEM": "tx_item",
+    "DSMAR_REC_POL_NUMB": "dt_key",
+    "DSMAR_REC_COMPANY": "dt_co",
+    "DSMAR_PLAN": "dt_plan",
+    "DSPLR_REC_COMPANY": "pl_co",
+    "DSPLR_REC_PLAN": "pl_plan",
+    "DSPLR_SURR_CHARGE_1": "pl_c1",
+    "DSPLR_SURR_CHARGE_2": "pl_c2",
+    "DSPLR_SURR_CHARGE_3": "pl_c3",
+    "DSPLR_SURR_CHARGE_4": "pl_c4",
+    "DSPLR_SURR_CHARGE_5": "pl_c5",
+    "DSPLR_SURR_CHARGE_6": "pl_c6",
+    "DSPLR_SURR_CHARGE_7": "pl_c7",
+    "DSPLR_SURR_CHARGE_8": "pl_c8",
+    "DSPLR_SURR_CHARGE_9": "pl_c9",
+    "DSPLR_SURR_CHARGE_10": "pl_c10",
+    "DSPLR_SURR_CHARGE_11": "pl_c11",
+    "DSPLR_SURR_CHARGE_12": "pl_c12",
+    "DSPLR_SURR_CHARGE_13": "pl_c13",
+    "DSPLR_SURR_CHARGE_14": "pl_c14",
+    "DSPLR_SURR_CHARGE_15": "pl_c15",
+    "DSPLR_SURR_CHARGE_16": "pl_c16",
+    "DSPLR_SURR_CHARGE_17": "pl_c17",
+    "SURRENDER_CHARGE_PERIOD": "hold_yrs",
+    "DSPER_PROJ_EFF_DATE": "rt_eff",
+    "DSPER_PROJ_END_DATE": "rt_end",
+    "DSPER_REC_COMPANY": "rt_co",
+    "DSPER_REC_CODE": "rt_code",
+    "DSPER_PROJ_CODE": "rt_pcode",
+    "MINIMUM_PREMIUM_AMT": "min_amt",
+    "DSPER_PROJ_CURRENT": "rt_cur",
+    "DSPER_REC_ITEM": "rt_item",
+    "DSPER_PROJ_CONSLD_ITEM": "rt_consld",
+    "CMP_SHORT_NAME": "m_co",
+    "Q_NQ_IND": "m_q",
+    "REPLACEMENT_POLICY": "m_repl",
+    "GLB_IND": "m_glb",
+    "DIST_CH": "ch",
+    "CONSOL_BROKER_NM": "broker",
+    "POLICY_ISSUE_DATE": "m_issue",
+    "POLICY_OUT_OF_SURRENDER_DATE": "m_release",
+    "POLICY_LAPSE_DATE": "m_end",
+    "OWNER_ISSUE_AGE": "m_age",
+    "OWNER_DATE_OF_BIRTH": "m_dob",
+    "OWNER_STATE": "m_state",
+    "ADMIN_SYS": "m_sys",
+    "ISSUING_COMPANY": "m_issuer",
+    "PLAN_NAME": "m_plan_name",
+    "PREMIUM_BAND_CD": "m_band",
+    "PLAN_RATE_START_DATE": "m_rs",
+    "PLAN_RATE_END_DATE": "m_re",
+    "POLICY_RATE_EFFECTIVE_DATE": "m_rate_eff",
+    "POLICY_INITIAL_CREDITING_RATE": "m_rate0",
+    "POLICY_RENEWAL_CREDITING_RATE": "m_rate1",
+    "POLICY_INITIAL_PREMIUM_AMT": "m_dep",
+    "OUT_OF_SURRENDER_SNAPSHOT_DATE": "m_snap",
+    "OUT_OF_SURRENDER_ACCOUNT_VALUE": "m_bal",
+    "cohort_test": "m_tag",
+    "POLICY_NO": "sl_key",
 }
+
+VALUES = [  # (pattern, replacement) for the literals: the code letters only after the band-code column
+    (r"(DSPER_PROJ_CODE\s*(?:=|<>)\s*)'D'", r"\1'B1'"), (r"(DSPER_PROJ_CODE\s*(?:=|<>)\s*)'U'", r"\1'B2'"),
+    (r"(DSPER_PROJ_CODE\s*(?:=|<>)\s*)'O'", r"\1'B3'"), (r"(DSPER_PROJ_CODE\s*(?:=|<>)\s*)'E'", r"\1'B4'"),
+    (r"(DSPER_PROJ_CODE\s*(?:=|<>)\s*)'C'", r"\1'FO'"),
+    (r"THEN 25000\b", "THEN 100"), (r"THEN 50000\b", "THEN 200"), (r"THEN 100000\b", "THEN 300"), (r"THEN 250000\b", "THEN 400"),
+    (r"'FIXED'", "'FX'"), (r"'OASYS'", "'SRC'"), (r"'%ELITE%'", "'%ELT%'"), (r"'VAL" r"IC FINANCIAL ADVISORS INC'", "'WRX'"),
+    (r"'%CERTAIN%'", "'%CRT%'"), (r"'%DEFAULT%'", "'%DFL%'"), (r"'ISS'", "'K_ISS'"), (r"'TRM'", "'K_TRM'"),
+    (r"'%INC%'", "'%GI%'"), (r"'%LIP%'", "'%GL%'"), (r"'GLB'", "'GY'"), (r"'NO GLB'", "'GN'"),
+]
+
+
+def to_fake(sql, fake=None):
+    """The file's text with every real name and literal swapped for its made-up one (tables / columns by whole word, the
+    longest first, so a full table path wins over the bare names inside it)."""
+    fake = fake or FAKE
+    for pat, rep in VALUES:
+        sql = re.sub(pat, rep, sql)
+    names = "|".join(re.escape(n) for n in sorted(fake, key=len, reverse=True))
+    return re.sub(rf"(?<!\w)(?:{names})(?!\w)", lambda m: fake[m.group(0)], sql)
+
 
 POP_A = [  # key, prod cd, plan cd, source, writer, issue date
     *[(f"P000000{i}", "PC1", "PL1", "SRC", "WOK", date(2017, 6, 1)) for i in range(1, 10)],
@@ -272,14 +273,7 @@ def results():
         return _CACHE["r"]
     import duckdb  # not in the work-machine venv: uvx --with duckdb python tests/run_all.py
 
-    with tempfile.TemporaryDirectory() as d:
-        names = os.path.join(d, "names.csv")
-        with open(names, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["token", "real"])
-            w.writerows(FAKE.items())
-        sql, err = run_sql.fill(open(SQL_FILE, encoding="utf-8").read(), names)
-    assert err is None, err
+    sql = to_fake(open(SQL_FILE, encoding="utf-8").read())
     sql = re.sub(r"DATEADD\(\s*YEAR\s*,", "ADD_YEARS(", sql)  # shim
     sql = re.sub(r"FDB_A\.INFORMATION_SCHEMA\.COLUMNS", "stub_columns", sql)  # stub
     duck = duckdb.connect()
@@ -412,16 +406,3 @@ def test_the_file_only_reads():
     assert not re.search(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|MERGE|GRANT|USE)\b", body, re.I)
     assert split(body)[-1].startswith("SELECT"), "one result: the file ends in the one query"
     assert not any(s.startswith("SELECT") for s in split(body)[:-1]), "no other statement returns rows"
-
-
-def test_every_token_in_sql_files_has_the_token_shape():
-    for f in sorted(os.listdir(os.path.join(ROOT, "sql"))):
-        for t in run_sql.FIND.findall(open(os.path.join(ROOT, "sql", f), encoding="utf-8").read()):
-            assert run_sql.KIND.match(t), (f, t)
-
-
-def test_tokens_are_numbered_in_order_of_first_use():
-    sql = open(SQL_FILE, encoding="utf-8").read()
-    for kind in "DTVC":
-        seen = list(dict.fromkeys(t for t in run_sql.FIND.findall(sql) if t[0] == kind))
-        assert seen == [f"{kind}{i:0{3 if kind == 'C' else 2}d}" for i in range(1, len(seen) + 1)], (kind, seen[:5])

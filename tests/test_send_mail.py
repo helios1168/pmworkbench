@@ -1,7 +1,7 @@
 """
 test_send_mail.py -- `tools/send_mail.py`: preview and send of files under data/safe/ through an SMTP relay.
 
-smtplib.SMTP is a fake that records what it is given; no network.  Settings live in a scratch names.csv.
+smtplib.SMTP is a fake that records what it is given; no network.  Settings live in a scratch mail.txt.
 """
 from __future__ import annotations
 
@@ -50,13 +50,13 @@ class FakeSMTP:
         self.rec["msgs"].append(msg)
 
 
-def setup(names=("V18,relay.example", "V19,a@example.test", "V20,b@example.test"), offers_tls=True, refuse=None):
-    """A scratch root with data/safe/{names.csv, last.csv (header + 2 rows)}; fake SMTP installed. Returns the root."""
+def setup(lines=("host=relay.example", "from=a@example.test", "to=b@example.test"), offers_tls=True, refuse=None):
+    """A scratch root with data/safe/{mail.txt, last.csv (header + 2 rows)}; fake SMTP installed. Returns the root."""
     root = tempfile.mkdtemp()
     safe = os.path.join(root, "data", "safe")
     os.makedirs(safe)
-    with open(os.path.join(safe, "names.csv"), "w", encoding="utf-8") as f:
-        f.write("token,real\n" + "".join(n + "\n" for n in names))
+    with open(os.path.join(safe, "mail.txt"), "w", encoding="utf-8") as f:
+        f.write("".join(n + "\n" for n in lines))
     with open(os.path.join(safe, "last.csv"), "w", encoding="utf-8") as f:
         f.write(f"A,B\n1,{SECRET}\n2,x\n")
     CALLS.clear()
@@ -153,12 +153,15 @@ def test_server_refusal_prints_error_only():
         shutil.rmtree(root)
 
 
-def test_missing_token_names_it_and_the_file():
-    root = setup(names=("V19,a@example.test", "V20,b@example.test"))
+def test_missing_key_or_file_names_the_file():
+    mail = lambda root: os.path.join(root, "data", "safe", "mail.txt")
+    root = setup(lines=("from=a@example.test", "to=b@example.test"))
     try:
         out = run(root, "--send")
-        assert out.startswith("ERROR: ") and "{{V18}}" in out, out
-        assert os.path.join(root, "data", "safe", "names.csv") in out, out
+        assert out.startswith("ERROR: ") and "host=" in out and mail(root) in out, out
+        os.remove(mail(root))
+        out = run(root, "--send")
+        assert out.startswith("ERROR: ") and "not found" in out and mail(root) in out, out
         assert CALLS == []
     finally:
         shutil.rmtree(root)
