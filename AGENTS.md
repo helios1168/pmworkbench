@@ -22,8 +22,7 @@ Clone: `C:\Users\ntlee\pmworkbench`, branch `m5-studio/modeling`. PowerShell, no
 - Full Windows path for every file named, e.g. `C:\Users\ntlee\pmworkbench\data\safe\last.csv`. Scripts print the absolute paths they write.
 - Login is the credentials JSON named in `data\safe\credentials_path.txt` (set once with `.\tools\dev\use_credentials.ps1 <path>`), else `[default]` in connections.toml.
 - Scripts cannot run on the Mac: say what was and was not tested.
-- Mail: F7 (or `.\tools\draft_mail.ps1 [-Path ...] [-Show]`) saves an Outlook draft with `data\safe\last.csv` attached (classic Outlook only; any file must be under `data\safe\`, max 10 MB). It only drafts, never sends: the owner reviews and sends by hand. The body has path, size, row count and time per file, nothing from inside it.
-- One-time: the owner writes the recipient (one address, first line) into `C:\Users\ntlee\pmworkbench\data\safe\mail_to.txt`; gitignored, never in the repo.
+- Mail: F7 previews, F8 sends `data\safe\last.csv` through the work relay (`.\.venv\Scripts\python.exe tools\send_mail.py [paths...] [--send]`). Settings are tokens in `data\safe\names.csv`: `{{V18}}` SMTP host, `{{V19}}` from, `{{V20}}` to (port 25, STARTTLS if offered, no login). Guards before any network: each file exists, is non-empty, is under `data\safe\`, at most 10 MB, at most 20 MB together. The owner reviews the F7 preview, then presses F8. The body has path, size, row count and time per file, nothing from inside it.
 - Helix: F5 (whole file) and F6 (selection) run through `tools\run_sql.py`, bound in the repo-local `.helix/config.toml`; `.\tools\sql_session.ps1` in its own pane logs in once a day. It reloads a pulled `run_sql.py` by itself (not `serve`/`send`: restart it); Ctrl+C stops it. Key lines: https://github.com/helios1168/td/blob/m5-studio/maps/AGENTS.md, section "Developer experience".
 
 ## SQL conventions
