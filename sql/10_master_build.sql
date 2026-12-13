@@ -37,6 +37,7 @@ SELECT
     END AS {{C045}}
     , {{C046}}
     , {{C047}}
+    -- v2: TRY_TO_NUMBER replaces the original's implicit cast: an invalid link becomes NULL instead of failing the run.
     , TRY_TO_NUMBER({{C048}}::VARCHAR) AS LINK_N
     , TRY_TO_DATE({{C085}}::VARCHAR, 'YYYYMMDD') AS {{C085}}
     , {{C087}}
@@ -244,10 +245,12 @@ OA_SRC AS (
             -- v2: follow-on rows (code V17) never join as initial rates.
             AND RATES.{{C044}} <> '{{V17}}'
         -- Keep only the highest band the key qualifies for.
-        -- v2: ties on band minimum and start date broken by end date, then item (last keys), so the row is stable.
+        -- v2: ties on band minimum and start date broken by end date, item, then link and every other carried field
+        --     (last keys, fixed direction, nulls last), so the row is the same whatever the row order.
         QUALIFY ROW_NUMBER() OVER (
             PARTITION BY ISS.{{C010}}
             ORDER BY RATES.{{C045}} DESC, RATES.{{C040}} DESC, RATES.{{C041}} DESC NULLS LAST, RATES.{{C047}} DESC NULLS LAST
+                , RATES.LINK_N DESC NULLS LAST, RATES.{{C044}} DESC NULLS LAST, RATES.{{C085}} DESC NULLS LAST, RATES.{{C087}} DESC NULLS LAST
         ) = 1
     ),
     -- v2: first termination row on or after the OOS date (same tie rule as TRM_FIRST).
@@ -316,9 +319,9 @@ OA_SRC AS (
         , B.{{C066}}
         , B.{{C067}}
         , B.{{C068}}
-        -- v2: the rate on the chain row that holds the OOS date; if none does, the first hop (flag below).
+        -- v2: the rate on the chain row that holds the OOS date (its own NULL stays NULL); if no row holds it, the first hop (flag below).
         --     Divided by 100 to match the initial rate's units, as the first build did.
-        , COALESCE(H.HOLD_CUR, F.FIRST_CUR) / 100 AS {{C069}}
+        , CASE WHEN H.KEY_ID IS NOT NULL THEN H.HOLD_CUR ELSE F.FIRST_CUR END / 100 AS {{C069}}
         -- v2: the first-hop rate alone, for comparison with the line above.
         , F.FIRST_CUR / 100 AS {{C099}}
         -- v2: rows in the chain (0 = no chain), hop number of the row used (null = fallback), and 1 = no chain row holds the date.

@@ -242,6 +242,42 @@ def test_chain_depth_is_capped_at_10_hops_and_a_loop_stops():
     assert loop["m_hops"] == 10 and loop["m_noflag"] == 0 and loop["m_hop_used"] == 1 and near(loop["m_rate1"], 8.0)
 
 
+def _add_unit(duck, plan, key):
+    duck.execute("INSERT INTO FDB_A.FSCH_A.T_PLAN VALUES ('CO1', ?, 'T', 5, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)", [plan])
+    duck.execute("INSERT INTO FDB_B.FSCH_B.T_POP_A VALUES (?, 'PC1', 'PL1', 'SRC', 'WOK', '2017-06-01', 'CMP', 'Q', 'N', 'X', NULL)", [key])
+    duck.execute("INSERT INTO FDB_A.FSCH_A.T_TXN VALUES (?, 'K_ISS', 20190601, 20190601, 0.05, 100, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 20190601, NULL)", [key])
+    duck.execute("INSERT INTO FDB_A.FSCH_A.T_DET VALUES (?, 'CO1', ?, 'SYS', 60, 'ST', 19600101)", [key, plan])
+
+
+def _add_rates(duck, rows):
+    for r in rows:
+        duck.execute("INSERT INTO FDB_A.FSCH_A.T_RATE VALUES (?, ?, 'CO1', ?, ?, ?, ?, ?, NULL, NULL, NULL)", list(r))
+
+
+def test_a_holding_row_with_a_null_rate_stays_null_not_the_first_hop_rate():
+    def extra(duck):  # hop 1 (rate 3.0) ends before OOS 2020-06-01; hop 2 holds it and has no rate
+        _add_unit(duck, "PK", "V0000093")
+        _add_rates(duck, [(20170101, 20991231, "PK", "B2", 5.0, 95, "950"), (20170101, 20181231, "PK", "FO", 3.0, 950, "951"),
+                          (20170101, 20991231, "PK", "FO", None, 951, None)])
+
+    r = run(extra)[2]["V0000093"]
+    assert r["m_rate1"] is None and r["m_hop_used"] == 2 and r["m_noflag"] == 0 and near(r["m_rate_fh"], 3.0), r
+
+
+def test_duplicate_initial_items_with_different_links_pick_the_same_rate_in_either_row_order():
+    rows = [(20170101, 20991231, "PL", "B2", 5.0, 96, "961"), (20170101, 20991231, "PL", "B2", 5.0, 96, "962"),
+            (20170101, 20991231, "PL", "FO", 1.0, 961, None), (20170101, 20991231, "PL", "FO", 2.0, 962, None)]
+
+    def extra(rev):  # same item, band and dates; successors 961 (1.0) and 962 (2.0); inserted in either order
+        def f(duck):
+            _add_unit(duck, "PL", "V0000094")
+            _add_rates(duck, rows[::-1] if rev else rows)
+        return f
+
+    got = [run(extra(rev), reverse=rev)[2]["V0000094"]["m_rate1"] for rev in (False, True)]
+    assert near(got[0], 2.0) and near(got[1], 2.0), got
+
+
 # ---- 3. the cut -------------------------------------------------------------------------------------------------------
 def test_cut_follows_the_feed_date_minus_90_days():
     rows = base()[2]
