@@ -10,7 +10,7 @@
 -- ====================================================================================================
 
 -- Population: the units the build starts from.
-CREATE OR REPLACE TEMPORARY TABLE tmp_pop AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_pop AS
 SELECT POL.POLICY_NUM AS KEY_ID
 FROM LIFE_PROD.LIF_MURKYLAKE.POLICY_INFO POL
 INNER JOIN LIFE_PROD.LIF_MURKYLAKE.PRODUCT_INFO PROD
@@ -26,7 +26,7 @@ WHERE PROD.PRODUCT_LINE_DESC = 'FIXED'
     AND POL.POLICY_ISSUE_DTE >= '2016-01-01';
 
 -- Issue transaction, one row per unit (latest effective date, then latest item).
-CREATE OR REPLACE TEMPORARY TABLE tmp_iss AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_iss AS
 SELECT
     DSHIR_REC_POL_NUMB
     , TRY_TO_DATE(DSHIR_EFFECTIVE_DATE::VARCHAR, 'YYYYMMDD') AS DSHIR_EFFECTIVE_DATE
@@ -45,7 +45,7 @@ QUALIFY ROW_NUMBER() OVER (
 ) = 1;
 
 -- Termination transactions, all rows (the build does not reduce them to one per unit).
-CREATE OR REPLACE TEMPORARY TABLE tmp_trm AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_trm AS
 SELECT
     DSHIR_REC_POL_NUMB
     , TRY_TO_DATE(DSHIR_EFFECTIVE_DATE::VARCHAR, 'YYYYMMDD') AS DSHIR_EFFECTIVE_DATE
@@ -53,12 +53,12 @@ FROM IR_PROD.OASYS.DATASHIR
 WHERE DSHIR_FUNCTION = 'TRM';
 
 -- Details per unit.
-CREATE OR REPLACE TEMPORARY TABLE tmp_details AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_details AS
 SELECT DSMAR_REC_POL_NUMB, DSMAR_REC_COMPANY, DSMAR_PLAN
 FROM IR_PROD.OASYS.DATASMAR;
 
 -- Hold period per product: the index of the first zero in the 17-step schedule.
-CREATE OR REPLACE TEMPORARY TABLE tmp_prodd AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_prodd AS
 SELECT
     DSPLR_REC_COMPANY
     , DSPLR_REC_PLAN
@@ -84,7 +84,7 @@ SELECT
 FROM IR_PROD.OASYS.DATASPLR;
 
 -- Rate table rows, with the band minimum derived from the band code.
-CREATE OR REPLACE TEMPORARY TABLE tmp_rates_raw AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_rates_raw AS
 SELECT
     TRY_TO_DATE(DSPER_PROJ_EFF_DATE::VARCHAR, 'YYYYMMDD') AS DSPER_PROJ_EFF_DATE
     , TRY_TO_DATE(DSPER_PROJ_END_DATE::VARCHAR, 'YYYYMMDD') AS DSPER_PROJ_END_DATE
@@ -104,10 +104,10 @@ SELECT
 FROM IR_PROD.OASYS.DATASPER;
 
 -- Initial rate rows (not the follow-on code), each joined to its follow-on rows. FOLLOW_ITEM is null when none link.
-CREATE OR REPLACE TEMPORARY TABLE tmp_rates AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_rates AS
 SELECT RI.*, RF.DSPER_REC_ITEM AS FOLLOW_ITEM
-FROM tmp_rates_raw RI
-LEFT JOIN tmp_rates_raw RF
+FROM SSDB_PROD.LR_STRATEGY.tmp_rates_raw RI
+LEFT JOIN SSDB_PROD.LR_STRATEGY.tmp_rates_raw RF
     ON RI.DSPER_REC_COMPANY = RF.DSPER_REC_COMPANY
         AND RI.DSPER_REC_CODE = RF.DSPER_REC_CODE
         AND RI.DSPER_PROJ_CONSLD_ITEM = RF.DSPER_REC_ITEM
@@ -116,7 +116,7 @@ WHERE RI.DSPER_PROJ_CODE <> 'C';
 
 -- Build chain, before the join to the population: issue + details, + product, + rate match (all matching rows),
 -- then one row per unit (highest band minimum, latest rate start) with the release date.
-CREATE OR REPLACE TEMPORARY TABLE tmp_oa3 AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_oa3 AS
 SELECT
     ISS.DSHIR_REC_POL_NUMB AS KEY_ID
     , ISS.DSHIR_EFFECTIVE_DATE AS ISS_DATE
@@ -125,65 +125,65 @@ SELECT
     , ISS.DSHIR_PRN_DEPOSIT AS DEPOSIT
     , DET.DSMAR_REC_COMPANY AS COMPANY
     , DET.DSMAR_PLAN AS PLAN_CODE
-FROM tmp_iss ISS
-JOIN tmp_details DET
+FROM SSDB_PROD.LR_STRATEGY.tmp_iss ISS
+JOIN SSDB_PROD.LR_STRATEGY.tmp_details DET
     ON ISS.DSHIR_REC_POL_NUMB = DET.DSMAR_REC_POL_NUMB;
 
-CREATE OR REPLACE TEMPORARY TABLE tmp_oa4 AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_oa4 AS
 SELECT O.*, PD.SURRENDER_CHARGE_PERIOD AS HOLD_YEARS
-FROM tmp_oa3 O
-JOIN tmp_prodd PD
+FROM SSDB_PROD.LR_STRATEGY.tmp_oa3 O
+JOIN SSDB_PROD.LR_STRATEGY.tmp_prodd PD
     ON O.COMPANY = PD.DSPLR_REC_COMPANY
         AND O.PLAN_CODE = PD.DSPLR_REC_PLAN;
 
-CREATE OR REPLACE TEMPORARY TABLE tmp_oa5 AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_oa5 AS
 SELECT
     O.*
     , R.MINIMUM_PREMIUM_AMT AS MIN_AMT
     , R.DSPER_PROJ_EFF_DATE AS BAND_START
     , R.DSPER_PROJ_CURRENT AS INIT_CURRENT
-FROM tmp_oa4 O
-JOIN tmp_rates R
+FROM SSDB_PROD.LR_STRATEGY.tmp_oa4 O
+JOIN SSDB_PROD.LR_STRATEGY.tmp_rates R
     ON O.COMPANY = R.DSPER_REC_COMPANY
         AND O.PLAN_CODE = R.DSPER_REC_CODE
         AND R.DSPER_PROJ_EFF_DATE IS NOT NULL
         AND O.RATE_DATE BETWEEN R.DSPER_PROJ_EFF_DATE AND R.DSPER_PROJ_END_DATE
         AND O.DEPOSIT >= R.MINIMUM_PREMIUM_AMT;
 
-CREATE OR REPLACE TEMPORARY TABLE tmp_oa5q AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_oa5q AS
 SELECT O.*, DATEADD(YEAR, O.HOLD_YEARS, O.ISS_DATE) AS RELEASE_DATE
-FROM tmp_oa5 O
+FROM SSDB_PROD.LR_STRATEGY.tmp_oa5 O
 QUALIFY ROW_NUMBER() OVER (PARTITION BY O.KEY_ID ORDER BY O.MIN_AMT DESC, O.BAND_START DESC) = 1;
 
 -- Population rows after each step (population joined to the step's result, as the build joins them).
-CREATE OR REPLACE TEMPORARY TABLE tmp_steps AS
-SELECT 1 AS STEP_NO, '1_population' AS STEP_NAME, KEY_ID FROM tmp_pop
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_steps AS
+SELECT 1 AS STEP_NO, '1_population' AS STEP_NAME, KEY_ID FROM SSDB_PROD.LR_STRATEGY.tmp_pop
 UNION ALL
 SELECT 2, '2_issue_txn', PH.KEY_ID
-FROM tmp_pop PH JOIN tmp_iss ISS ON PH.KEY_ID = ISS.DSHIR_REC_POL_NUMB
+FROM SSDB_PROD.LR_STRATEGY.tmp_pop PH JOIN SSDB_PROD.LR_STRATEGY.tmp_iss ISS ON PH.KEY_ID = ISS.DSHIR_REC_POL_NUMB
 UNION ALL
 SELECT 3, '3_details', PH.KEY_ID
-FROM tmp_pop PH JOIN tmp_oa3 O ON PH.KEY_ID = O.KEY_ID
+FROM SSDB_PROD.LR_STRATEGY.tmp_pop PH JOIN SSDB_PROD.LR_STRATEGY.tmp_oa3 O ON PH.KEY_ID = O.KEY_ID
 UNION ALL
 SELECT 4, '4_product', PH.KEY_ID
-FROM tmp_pop PH JOIN tmp_oa4 O ON PH.KEY_ID = O.KEY_ID
+FROM SSDB_PROD.LR_STRATEGY.tmp_pop PH JOIN SSDB_PROD.LR_STRATEGY.tmp_oa4 O ON PH.KEY_ID = O.KEY_ID
 UNION ALL
 SELECT 5, '5_rate_match', PH.KEY_ID
-FROM tmp_pop PH JOIN tmp_oa5 O ON PH.KEY_ID = O.KEY_ID
+FROM SSDB_PROD.LR_STRATEGY.tmp_pop PH JOIN SSDB_PROD.LR_STRATEGY.tmp_oa5 O ON PH.KEY_ID = O.KEY_ID
 UNION ALL
 SELECT 6, '6_hold_period', PH.KEY_ID
-FROM tmp_pop PH JOIN tmp_oa5q O ON PH.KEY_ID = O.KEY_ID
+FROM SSDB_PROD.LR_STRATEGY.tmp_pop PH JOIN SSDB_PROD.LR_STRATEGY.tmp_oa5q O ON PH.KEY_ID = O.KEY_ID
 WHERE O.HOLD_YEARS IS NOT NULL
 UNION ALL
 SELECT 7, '7_final', PH.KEY_ID
-FROM tmp_pop PH
-JOIN tmp_oa5q O ON PH.KEY_ID = O.KEY_ID
+FROM SSDB_PROD.LR_STRATEGY.tmp_pop PH
+JOIN SSDB_PROD.LR_STRATEGY.tmp_oa5q O ON PH.KEY_ID = O.KEY_ID
 WHERE O.RELEASE_DATE <= '2026-09-01';
 
 -- ====================================================================================================
 -- A. Grain. Question: is the master table one row per unit? Rows, distinct keys, keys on 2+ rows.
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_a AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_a AS
 SELECT 'A_GRAIN' AS SECTION, 'master' AS ITEM, CAST(NULL AS VARCHAR) AS COLUMN_NAME, 'row_count' AS METRIC, COUNT(*)::VARCHAR AS VALUE, 10 AS SORT_KEY
 FROM SSDB_PROD.LR_STRATEGY.nl_scratch
 UNION ALL
@@ -199,7 +199,7 @@ FROM (SELECT POLICY_NUM FROM SSDB_PROD.LR_STRATEGY.nl_scratch GROUP BY POLICY_NU
 --    has <= 30 distinct values (dates excluded). The key column gets null_share and distinct_count only.
 --    KIND: T text, N numeric, D date (the kind is fixed here: a wrong kind fails the cast loudly).
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_cols AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_cols AS
 SELECT 1 AS ORD, 'CMP_SHORT_NAME' AS COL, 'T' AS KIND, CAST(CMP_SHORT_NAME AS VARCHAR) AS V, CAST(NULL AS DOUBLE) AS N, CAST(NULL AS DATE) AS D FROM SSDB_PROD.LR_STRATEGY.nl_scratch
 UNION ALL SELECT 2, 'Q_NQ_IND', 'T', CAST(Q_NQ_IND AS VARCHAR), CAST(NULL AS DOUBLE), CAST(NULL AS DATE) FROM SSDB_PROD.LR_STRATEGY.nl_scratch
 UNION ALL SELECT 3, 'REPLACEMENT_POLICY', 'T', CAST(REPLACEMENT_POLICY AS VARCHAR), CAST(NULL AS DOUBLE), CAST(NULL AS DATE) FROM SSDB_PROD.LR_STRATEGY.nl_scratch
@@ -231,34 +231,34 @@ UNION ALL SELECT 28, 'OUT_OF_SURRENDER_SNAPSHOT_DATE', 'D', CAST(OUT_OF_SURRENDE
 UNION ALL SELECT 29, 'OUT_OF_SURRENDER_ACCOUNT_VALUE', 'N', CAST(OUT_OF_SURRENDER_ACCOUNT_VALUE AS VARCHAR), CAST(OUT_OF_SURRENDER_ACCOUNT_VALUE AS DOUBLE), CAST(NULL AS DATE) FROM SSDB_PROD.LR_STRATEGY.nl_scratch
 UNION ALL SELECT 30, 'cohort_test', 'T', CAST(cohort_test AS VARCHAR), CAST(NULL AS DOUBLE), CAST(NULL AS DATE) FROM SSDB_PROD.LR_STRATEGY.nl_scratch;
 
-CREATE OR REPLACE TEMPORARY TABLE tmp_colstat AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_colstat AS
 SELECT
     ORD, COL, KIND
     , COUNT(*) AS N_ROWS, COUNT(V) AS N_VAL, COUNT(DISTINCT V) AS N_DIST
     , MIN(D) AS MIN_D, MAX(D) AS MAX_D
     , MIN(N) AS MIN_N, MEDIAN(N) AS MID_N, MAX(N) AS MAX_N
-FROM tmp_cols
+FROM SSDB_PROD.LR_STRATEGY.tmp_cols
 GROUP BY ORD, COL, KIND;
 
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_b AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_b AS
 SELECT 'B_COLUMNS' AS SECTION, 'master' AS ITEM, COL AS COLUMN_NAME, 'null_share' AS METRIC, ROUND(1 - N_VAL * 1.0 / NULLIF(N_ROWS, 0), 4)::VARCHAR AS VALUE, ORD * 10 + 1 AS SORT_KEY
-FROM tmp_colstat
+FROM SSDB_PROD.LR_STRATEGY.tmp_colstat
 UNION ALL
-SELECT 'B_COLUMNS', 'master', COL, 'distinct_count', N_DIST::VARCHAR, ORD * 10 + 2 FROM tmp_colstat
+SELECT 'B_COLUMNS', 'master', COL, 'distinct_count', N_DIST::VARCHAR, ORD * 10 + 2 FROM SSDB_PROD.LR_STRATEGY.tmp_colstat
 UNION ALL
-SELECT 'B_COLUMNS', 'master', COL, 'min_date', MIN_D::VARCHAR, ORD * 10 + 3 FROM tmp_colstat WHERE KIND = 'D'
+SELECT 'B_COLUMNS', 'master', COL, 'min_date', MIN_D::VARCHAR, ORD * 10 + 3 FROM SSDB_PROD.LR_STRATEGY.tmp_colstat WHERE KIND = 'D'
 UNION ALL
-SELECT 'B_COLUMNS', 'master', COL, 'max_date', MAX_D::VARCHAR, ORD * 10 + 4 FROM tmp_colstat WHERE KIND = 'D'
+SELECT 'B_COLUMNS', 'master', COL, 'max_date', MAX_D::VARCHAR, ORD * 10 + 4 FROM SSDB_PROD.LR_STRATEGY.tmp_colstat WHERE KIND = 'D'
 UNION ALL
-SELECT 'B_COLUMNS', 'master', COL, 'min', MIN_N::VARCHAR, ORD * 10 + 5 FROM tmp_colstat WHERE KIND = 'N'
+SELECT 'B_COLUMNS', 'master', COL, 'min', MIN_N::VARCHAR, ORD * 10 + 5 FROM SSDB_PROD.LR_STRATEGY.tmp_colstat WHERE KIND = 'N'
 UNION ALL
-SELECT 'B_COLUMNS', 'master', COL, 'p50', MID_N::VARCHAR, ORD * 10 + 6 FROM tmp_colstat WHERE KIND = 'N'
+SELECT 'B_COLUMNS', 'master', COL, 'p50', MID_N::VARCHAR, ORD * 10 + 6 FROM SSDB_PROD.LR_STRATEGY.tmp_colstat WHERE KIND = 'N'
 UNION ALL
-SELECT 'B_COLUMNS', 'master', COL, 'max', MAX_N::VARCHAR, ORD * 10 + 7 FROM tmp_colstat WHERE KIND = 'N'
+SELECT 'B_COLUMNS', 'master', COL, 'max', MAX_N::VARCHAR, ORD * 10 + 7 FROM SSDB_PROD.LR_STRATEGY.tmp_colstat WHERE KIND = 'N'
 UNION ALL
 SELECT 'B_COLUMNS', C.V, C.COL, 'value_count', COUNT(*)::VARCHAR, S.ORD * 10 + 8
-FROM tmp_cols C
-JOIN tmp_colstat S ON C.COL = S.COL
+FROM SSDB_PROD.LR_STRATEGY.tmp_cols C
+JOIN SSDB_PROD.LR_STRATEGY.tmp_colstat S ON C.COL = S.COL
 WHERE S.KIND <> 'D' AND S.N_DIST <= 30 AND C.V IS NOT NULL
 GROUP BY C.V, C.COL, S.ORD
 UNION ALL
@@ -274,35 +274,35 @@ FROM SSDB_PROD.LR_STRATEGY.nl_scratch;
 --    Step 5 is before the one-row-per-unit reduction. The termination join comes before that reduction in the build,
 --    so it never adds rows; step 7's row_count is the row count the master table should have.
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_c AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_c AS
 SELECT 'C_STEPS' AS SECTION, STEP_NAME AS ITEM, CAST(NULL AS VARCHAR) AS COLUMN_NAME, 'unit_count' AS METRIC, COUNT(DISTINCT KEY_ID)::VARCHAR AS VALUE, STEP_NO * 10 AS SORT_KEY
-FROM tmp_steps
+FROM SSDB_PROD.LR_STRATEGY.tmp_steps
 GROUP BY STEP_NO, STEP_NAME
 UNION ALL
 SELECT 'C_STEPS', STEP_NAME, CAST(NULL AS VARCHAR), 'row_count', COUNT(*)::VARCHAR, STEP_NO * 10 + 1
-FROM tmp_steps
+FROM SSDB_PROD.LR_STRATEGY.tmp_steps
 GROUP BY STEP_NO, STEP_NAME;
 
 -- ====================================================================================================
 -- D. Termination transactions. Question: how many termination rows does each population unit have, and when there
 --    are 2+, do their dates differ? (Dates are compared among the non-null ones.)
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_term_per AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_term_per AS
 SELECT P.KEY_ID, COUNT(T.DSHIR_REC_POL_NUMB) AS N_TRM, COUNT(DISTINCT T.DSHIR_EFFECTIVE_DATE) AS N_DATES
-FROM (SELECT DISTINCT KEY_ID FROM tmp_pop) P
-LEFT JOIN tmp_trm T ON P.KEY_ID = T.DSHIR_REC_POL_NUMB
+FROM (SELECT DISTINCT KEY_ID FROM SSDB_PROD.LR_STRATEGY.tmp_pop) P
+LEFT JOIN SSDB_PROD.LR_STRATEGY.tmp_trm T ON P.KEY_ID = T.DSHIR_REC_POL_NUMB
 GROUP BY P.KEY_ID;
 
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_d AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_d AS
 SELECT 'D_TERMINATION' AS SECTION, L.ITEM, CAST(NULL AS VARCHAR) AS COLUMN_NAME, 'unit_count' AS METRIC, COALESCE(H.N, 0)::VARCHAR AS VALUE, L.SORT_KEY
 FROM (VALUES ('n_0', 10), ('n_1', 20), ('n_2plus', 30), ('n_2plus_dates_differ', 40), ('n_2plus_dates_same', 50)) L(ITEM, SORT_KEY)
 LEFT JOIN (
     SELECT CASE WHEN N_TRM = 0 THEN 'n_0' WHEN N_TRM = 1 THEN 'n_1' ELSE 'n_2plus' END AS ITEM, COUNT(*) AS N
-    FROM tmp_term_per
+    FROM SSDB_PROD.LR_STRATEGY.tmp_term_per
     GROUP BY 1
     UNION ALL
     SELECT CASE WHEN N_DATES > 1 THEN 'n_2plus_dates_differ' ELSE 'n_2plus_dates_same' END, COUNT(*)
-    FROM tmp_term_per
+    FROM SSDB_PROD.LR_STRATEGY.tmp_term_per
     WHERE N_TRM >= 2
     GROUP BY 1
 ) H ON L.ITEM = H.ITEM;
@@ -311,42 +311,42 @@ LEFT JOIN (
 -- E. Follow-on rate history. Question: in the rate table, are follow-on rows unique per (company, code, item),
 --    are their dates filled, and how many initial rows link to a follow-on row at all?
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_fo_keys AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_fo_keys AS
 SELECT DSPER_REC_COMPANY AS CO, DSPER_REC_CODE AS CD, DSPER_REC_ITEM AS IT, COUNT(*) AS N
-FROM tmp_rates_raw
+FROM SSDB_PROD.LR_STRATEGY.tmp_rates_raw
 WHERE DSPER_PROJ_CODE = 'C'
 GROUP BY DSPER_REC_COMPANY, DSPER_REC_CODE, DSPER_REC_ITEM;
 
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_e AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_e AS
 SELECT 'E_FOLLOWON_RATES' AS SECTION, 'followon_rows' AS ITEM, CAST(NULL AS VARCHAR) AS COLUMN_NAME, 'row_count' AS METRIC, COUNT(*)::VARCHAR AS VALUE, 10 AS SORT_KEY
-FROM tmp_rates_raw
+FROM SSDB_PROD.LR_STRATEGY.tmp_rates_raw
 WHERE DSPER_PROJ_CODE = 'C'
 UNION ALL
-SELECT 'E_FOLLOWON_RATES', 'followon_keys_1_row', CAST(NULL AS VARCHAR), 'key_count', COUNT(*)::VARCHAR, 20 FROM tmp_fo_keys WHERE N = 1
+SELECT 'E_FOLLOWON_RATES', 'followon_keys_1_row', CAST(NULL AS VARCHAR), 'key_count', COUNT(*)::VARCHAR, 20 FROM SSDB_PROD.LR_STRATEGY.tmp_fo_keys WHERE N = 1
 UNION ALL
-SELECT 'E_FOLLOWON_RATES', 'followon_keys_2plus_rows', CAST(NULL AS VARCHAR), 'key_count', COUNT(*)::VARCHAR, 30 FROM tmp_fo_keys WHERE N > 1
+SELECT 'E_FOLLOWON_RATES', 'followon_keys_2plus_rows', CAST(NULL AS VARCHAR), 'key_count', COUNT(*)::VARCHAR, 30 FROM SSDB_PROD.LR_STRATEGY.tmp_fo_keys WHERE N > 1
 UNION ALL
 SELECT 'E_FOLLOWON_RATES', 'followon_rows', 'DSPER_PROJ_EFF_DATE', 'null_share', ROUND(AVG(CASE WHEN DSPER_PROJ_EFF_DATE IS NULL THEN 1.0 ELSE 0.0 END), 4)::VARCHAR, 40
-FROM tmp_rates_raw
+FROM SSDB_PROD.LR_STRATEGY.tmp_rates_raw
 WHERE DSPER_PROJ_CODE = 'C'
 UNION ALL
 SELECT 'E_FOLLOWON_RATES', 'followon_rows', 'DSPER_PROJ_END_DATE', 'null_share', ROUND(AVG(CASE WHEN DSPER_PROJ_END_DATE IS NULL THEN 1.0 ELSE 0.0 END), 4)::VARCHAR, 50
-FROM tmp_rates_raw
+FROM SSDB_PROD.LR_STRATEGY.tmp_rates_raw
 WHERE DSPER_PROJ_CODE = 'C'
 UNION ALL
 SELECT 'E_FOLLOWON_RATES', 'initial_rows', CAST(NULL AS VARCHAR), 'row_count', COUNT(*)::VARCHAR, 60
-FROM tmp_rates_raw
+FROM SSDB_PROD.LR_STRATEGY.tmp_rates_raw
 WHERE DSPER_PROJ_CODE <> 'C'
 UNION ALL
 SELECT 'E_FOLLOWON_RATES', 'initial_rows_linked', CAST(NULL AS VARCHAR), 'row_count', COUNT(K.IT)::VARCHAR, 70
-FROM tmp_rates_raw I
-LEFT JOIN tmp_fo_keys K
+FROM SSDB_PROD.LR_STRATEGY.tmp_rates_raw I
+LEFT JOIN SSDB_PROD.LR_STRATEGY.tmp_fo_keys K
     ON I.DSPER_REC_COMPANY = K.CO AND I.DSPER_REC_CODE = K.CD AND I.DSPER_PROJ_CONSLD_ITEM = K.IT
 WHERE I.DSPER_PROJ_CODE <> 'C'
 UNION ALL
 SELECT 'E_FOLLOWON_RATES', 'initial_rows_not_linked', CAST(NULL AS VARCHAR), 'row_count', COUNT(*)::VARCHAR, 80
-FROM tmp_rates_raw I
-LEFT JOIN tmp_fo_keys K
+FROM SSDB_PROD.LR_STRATEGY.tmp_rates_raw I
+LEFT JOIN SSDB_PROD.LR_STRATEGY.tmp_fo_keys K
     ON I.DSPER_REC_COMPANY = K.CO AND I.DSPER_REC_CODE = K.CD AND I.DSPER_PROJ_CONSLD_ITEM = K.IT
 WHERE I.DSPER_PROJ_CODE <> 'C' AND K.IT IS NULL;
 
@@ -355,7 +355,7 @@ WHERE I.DSPER_PROJ_CODE <> 'C' AND K.IT IS NULL;
 --    rate, or only after x100 or /100? Units: population units that reach step 4 (issue, details, product).
 --    no_link = no initial rate row matched; null_rate = either rate is null. Tolerance 0.000001.
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_rate_cmp AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_rate_cmp AS
 SELECT
     B.KEY_ID
     , CASE
@@ -366,19 +366,19 @@ SELECT
         WHEN ABS(Q.ISS_RATE / 100 - Q.INIT_CURRENT) < 0.000001 THEN 'equal_div100'
         ELSE 'other'
     END AS ITEM
-FROM (SELECT DISTINCT KEY_ID FROM tmp_oa4 WHERE KEY_ID IN (SELECT KEY_ID FROM tmp_pop)) B
-LEFT JOIN tmp_oa5q Q ON B.KEY_ID = Q.KEY_ID;
+FROM (SELECT DISTINCT KEY_ID FROM SSDB_PROD.LR_STRATEGY.tmp_oa4 WHERE KEY_ID IN (SELECT KEY_ID FROM SSDB_PROD.LR_STRATEGY.tmp_pop)) B
+LEFT JOIN SSDB_PROD.LR_STRATEGY.tmp_oa5q Q ON B.KEY_ID = Q.KEY_ID;
 
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_f AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_f AS
 SELECT 'F_INITIAL_RATE' AS SECTION, L.ITEM, CAST(NULL AS VARCHAR) AS COLUMN_NAME, 'unit_count' AS METRIC, COALESCE(H.N, 0)::VARCHAR AS VALUE, L.SORT_KEY
 FROM (VALUES ('equal', 10), ('equal_x100', 20), ('equal_div100', 30), ('other', 40), ('null_rate', 50), ('no_link', 60)) L(ITEM, SORT_KEY)
-LEFT JOIN (SELECT ITEM, COUNT(*) AS N FROM tmp_rate_cmp GROUP BY ITEM) H ON L.ITEM = H.ITEM;
+LEFT JOIN (SELECT ITEM, COUNT(*) AS N FROM SSDB_PROD.LR_STRATEGY.tmp_rate_cmp GROUP BY ITEM) H ON L.ITEM = H.ITEM;
 
 -- ====================================================================================================
 -- G. Rate scale. Question: are the initial and follow-on rates in the master table on the same scale?
 --    Rows by value: < 1, 1 to 20, > 20, null.
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_g AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_g AS
 SELECT 'G_RATE_SCALE' AS SECTION, L.ITEM, L.COLUMN_NAME, 'row_count' AS METRIC, COALESCE(H.N, 0)::VARCHAR AS VALUE, L.SORT_KEY
 FROM (VALUES
     ('lt_1', 'POLICY_INITIAL_CREDITING_RATE', 10), ('1_to_20', 'POLICY_INITIAL_CREDITING_RATE', 20),
@@ -404,7 +404,7 @@ LEFT JOIN (
 -- H. End timing. Question: how long after the release date do units end (days, end date minus release date), and
 --    how are release dates spread over months? none = no end date; before = end date earlier than release date.
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_h AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_h AS
 SELECT 'H_END_TIMING' AS SECTION, L.ITEM, 'POLICY_LAPSE_DATE' AS COLUMN_NAME, 'row_count' AS METRIC, COALESCE(H.N, 0)::VARCHAR AS VALUE, L.SORT_KEY
 FROM (VALUES ('none', 10), ('before', 20), ('0_30', 30), ('31_90', 40), ('91_180', 50), ('gt_180', 60)) L(ITEM, SORT_KEY)
 LEFT JOIN (
@@ -438,22 +438,22 @@ GROUP BY YEAR(POLICY_OUT_OF_SURRENDER_DATE), MONTH(POLICY_OUT_OF_SURRENDER_DATE)
 --    rows_*: sales rows per unit (0 / 1 / 2+). channels_*: distinct channel values per unit, for units with 1+ rows
 --    (0 = every channel value is null).
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_sales_per AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_sales_per AS
 SELECT P.KEY_ID, COUNT(S.POLICY_NO) AS N_ROWS, COUNT(DISTINCT S.DIST_CH) AS N_CH
-FROM (SELECT DISTINCT KEY_ID FROM tmp_pop) P
+FROM (SELECT DISTINCT KEY_ID FROM SSDB_PROD.LR_STRATEGY.tmp_pop) P
 LEFT JOIN SSDB_PROD.LR_STRATEGY.CRBG_BASE_SALES_POLICYLEVEL S ON P.KEY_ID = S.POLICY_NO
 GROUP BY P.KEY_ID;
 
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_i AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_i AS
 SELECT 'I_SALES_SOURCE' AS SECTION, L.ITEM, CAST(NULL AS VARCHAR) AS COLUMN_NAME, 'unit_count' AS METRIC, COALESCE(H.N, 0)::VARCHAR AS VALUE, L.SORT_KEY
 FROM (VALUES ('rows_0', 10), ('rows_1', 20), ('rows_2plus', 30), ('channels_0', 40), ('channels_1', 50), ('channels_2plus', 60)) L(ITEM, SORT_KEY)
 LEFT JOIN (
     SELECT CASE WHEN N_ROWS = 0 THEN 'rows_0' WHEN N_ROWS = 1 THEN 'rows_1' ELSE 'rows_2plus' END AS ITEM, COUNT(*) AS N
-    FROM tmp_sales_per
+    FROM SSDB_PROD.LR_STRATEGY.tmp_sales_per
     GROUP BY 1
     UNION ALL
     SELECT CASE WHEN N_CH = 0 THEN 'channels_0' WHEN N_CH = 1 THEN 'channels_1' ELSE 'channels_2plus' END, COUNT(*)
-    FROM tmp_sales_per
+    FROM SSDB_PROD.LR_STRATEGY.tmp_sales_per
     WHERE N_ROWS >= 1
     GROUP BY 1
 ) H ON L.ITEM = H.ITEM;
@@ -462,7 +462,7 @@ LEFT JOIN (
 -- J. Balance. Question: how often is the balance missing, and how far before the release date is the snapshot it
 --    came from (days, release date minus snapshot date)? negative should not happen.
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_j AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_j AS
 SELECT 'J_BALANCE' AS SECTION, 'master' AS ITEM, 'OUT_OF_SURRENDER_ACCOUNT_VALUE' AS COLUMN_NAME, 'null_share' AS METRIC,
     ROUND(AVG(CASE WHEN OUT_OF_SURRENDER_ACCOUNT_VALUE IS NULL THEN 1.0 ELSE 0.0 END), 4)::VARCHAR AS VALUE, 10 AS SORT_KEY
 FROM SSDB_PROD.LR_STRATEGY.nl_scratch
@@ -487,7 +487,7 @@ LEFT JOIN (
 -- K. Metadata. Question: which columns do the transaction table and the rate table have (names, data types)?
 --    Look here for a termination-reason field and for rate-history fields.
 -- ====================================================================================================
-CREATE OR REPLACE TEMPORARY TABLE tmp_out_k AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp_out_k AS
 SELECT
     'K_METADATA' AS SECTION, TABLE_NAME AS ITEM, COLUMN_NAME, 'data_type' AS METRIC, DATA_TYPE AS VALUE
     , ORDINAL_POSITION + CASE WHEN UPPER(TABLE_CATALOG || '.' || TABLE_SCHEMA || '.' || TABLE_NAME) = UPPER('IR_PROD.OASYS.DATASHIR') THEN 1000 ELSE 2000 END AS SORT_KEY
@@ -499,16 +499,16 @@ WHERE UPPER(TABLE_CATALOG || '.' || TABLE_SCHEMA || '.' || TABLE_NAME) IN (UPPER
 -- ====================================================================================================
 SELECT * EXCLUDE (SORT_KEY)
 FROM (
-    SELECT * FROM tmp_out_a
-    UNION ALL SELECT * FROM tmp_out_b
-    UNION ALL SELECT * FROM tmp_out_c
-    UNION ALL SELECT * FROM tmp_out_d
-    UNION ALL SELECT * FROM tmp_out_e
-    UNION ALL SELECT * FROM tmp_out_f
-    UNION ALL SELECT * FROM tmp_out_g
-    UNION ALL SELECT * FROM tmp_out_h
-    UNION ALL SELECT * FROM tmp_out_i
-    UNION ALL SELECT * FROM tmp_out_j
-    UNION ALL SELECT * FROM tmp_out_k
+    SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_a
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_b
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_c
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_d
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_e
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_f
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_g
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_h
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_i
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_j
+    UNION ALL SELECT * FROM SSDB_PROD.LR_STRATEGY.tmp_out_k
 )
 ORDER BY SECTION, SORT_KEY, ITEM, COLUMN_NAME, METRIC;

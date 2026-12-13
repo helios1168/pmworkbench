@@ -6,13 +6,14 @@
 USE ROLE rl_ssdb_prod_life_annuities_analytics_pii_rw;
 USE WAREHOUSE wh_ir_prod_xs;
 USE DATABASE SSDB_PROD;
+USE SCHEMA SSDB_PROD.LR_STRATEGY;
 
 -- ====================================================================================================
 -- STEPS (temporary tables): parameters, rate rows, the follow-on chain.
 -- ====================================================================================================
 
 -- v2: the cut date is computed from the data (feed end), not typed in; 90 is the follow-up window in days.
-CREATE OR REPLACE TEMPORARY TABLE tmp10_param AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp10_param AS
 SELECT
     MAX(TRY_TO_DATE(DSHIR_EFFECTIVE_DATE::VARCHAR, 'YYYYMMDD')) AS FEED_DATE
     , 90 AS HORIZON_DAYS
@@ -22,7 +23,7 @@ WHERE DSHIR_FUNCTION = 'TRM';
 -- Rate table rows. LINK_N = the consolidated-item link as a number once (null when blank or not a number).
 -- v2: band minimums changed (code 'U' now 0, code 'O' 100000, code 'E' 250000; code 'D' removed, other codes stay 0):
 --     the old minimum for 'U' left out valid small deposits. Also carries the consolidation date and the band column.
-CREATE OR REPLACE TEMPORARY TABLE tmp10_rr AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp10_rr AS
 SELECT
     TRY_TO_DATE(DSPER_PROJ_EFF_DATE::VARCHAR, 'YYYYMMDD') AS DSPER_PROJ_EFF_DATE
     , TRY_TO_DATE(DSPER_PROJ_END_DATE::VARCHAR, 'YYYYMMDD') AS DSPER_PROJ_END_DATE
@@ -45,16 +46,16 @@ FROM IR_PROD.OASYS.DATASPER;
 
 -- v2: follow-on chain. Seeds = follow-on rows linked from any initial row; each next hop = the row whose item equals
 --     the previous row's link; depth cap 10 (also stops a loop). The first build read the first hop only.
-CREATE OR REPLACE TEMPORARY TABLE tmp10_chain AS
+CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp10_chain AS
 WITH RECURSIVE CH (CO, CD, ROOT_LINK, HOP, ITEM, EFF_D, END_D, CUR, NEXT_LINK) AS (
     SELECT
         F.DSPER_REC_COMPANY, F.DSPER_REC_CODE, S.LINK_N, CAST(1 AS INTEGER), F.DSPER_REC_ITEM, F.DSPER_PROJ_EFF_DATE, F.DSPER_PROJ_END_DATE, F.DSPER_PROJ_CURRENT, F.LINK_N
     FROM (
         SELECT DISTINCT DSPER_REC_COMPANY, DSPER_REC_CODE, LINK_N
-        FROM tmp10_rr
+        FROM SSDB_PROD.LR_STRATEGY.tmp10_rr
         WHERE DSPER_PROJ_CODE <> 'C' AND LINK_N IS NOT NULL
     ) S
-    JOIN tmp10_rr F
+    JOIN SSDB_PROD.LR_STRATEGY.tmp10_rr F
         ON S.DSPER_REC_COMPANY = F.DSPER_REC_COMPANY
             AND S.DSPER_REC_CODE = F.DSPER_REC_CODE
             AND S.LINK_N = F.DSPER_REC_ITEM
@@ -63,7 +64,7 @@ WITH RECURSIVE CH (CO, CD, ROOT_LINK, HOP, ITEM, EFF_D, END_D, CUR, NEXT_LINK) A
     SELECT
         C.CO, C.CD, C.ROOT_LINK, C.HOP + 1, F.DSPER_REC_ITEM, F.DSPER_PROJ_EFF_DATE, F.DSPER_PROJ_END_DATE, F.DSPER_PROJ_CURRENT, F.LINK_N
     FROM CH C
-    JOIN tmp10_rr F
+    JOIN SSDB_PROD.LR_STRATEGY.tmp10_rr F
         ON C.CO = F.DSPER_REC_COMPANY
             AND C.CD = F.DSPER_REC_CODE
             AND C.NEXT_LINK = F.DSPER_REC_ITEM
@@ -236,7 +237,7 @@ OA_SRC AS (
         JOIN PROD_DET
             ON DET.DSMAR_REC_COMPANY = PROD_DET.DSPLR_REC_COMPANY
             AND DET.DSMAR_PLAN = PROD_DET.DSPLR_REC_PLAN
-        JOIN tmp10_rr RATES
+        JOIN SSDB_PROD.LR_STRATEGY.tmp10_rr RATES
             ON DET.DSMAR_REC_COMPANY = RATES.DSPER_REC_COMPANY
             AND DET.DSMAR_PLAN = RATES.DSPER_REC_CODE
             AND RATES.DSPER_PROJ_EFF_DATE IS NOT NULL
@@ -279,7 +280,7 @@ OA_SRC AS (
                 ELSE 0
             END AS HOLDS
         FROM OA_BASE B
-        JOIN tmp10_chain CH
+        JOIN SSDB_PROD.LR_STRATEGY.tmp10_chain CH
             ON B.CO = CH.CO
             AND B.CD = CH.CD
             AND B.LINK_N = CH.ROOT_LINK
@@ -351,7 +352,7 @@ OA_SRC AS (
         ON B.POLICY_NUM = F.KEY_ID
     LEFT JOIN CH_HOLD H
         ON B.POLICY_NUM = H.KEY_ID
-    CROSS JOIN tmp10_param PARAM
+    CROSS JOIN SSDB_PROD.LR_STRATEGY.tmp10_param PARAM
 ),
 
 -- ============================================================

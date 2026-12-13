@@ -30,6 +30,7 @@ Clone: `C:\Users\ntlee\pmworkbench`, branch `m5-studio/modeling`. PowerShell, no
 SQL files go under `sql/`.
 
 - Real names and literals are written in the SQL as they are; `tools\run_sql.py` runs a file unchanged. Comments say what a step does, never what the result decides.
+- Every table in DDL and queries, temporary ones included, uses its full database.schema.table path (owner, 2026-12-13); temporary tables go in SSDB_PROD.LR_STRATEGY.
 - One Run All file ends in one result (parts are temporary tables with the same columns, unioned last).
 - Test on made-up tables in DuckDB first (`tests/test_master_checks.py` `FAKE` / `VALUES` swap the real names for made-up ones in the SQL text). The database's behaviour is settled only by its docs or the owner, never by DuckDB passing.
 - Tests run on the Mac, not the work machine: `uv run --no-project --python <the private repo's .venv python> --with duckdb python tests/run_all.py` (DuckDB is not in `requirements.txt`, which is the work machine's).

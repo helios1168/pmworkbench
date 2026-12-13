@@ -334,7 +334,7 @@ def test_v2_never_touches_the_first_builds_table():
     perm = [s for s in stmts if re.match(r"CREATE OR REPLACE TABLE", s)]
     assert len(perm) == 1 and perm[0].startswith("CREATE OR REPLACE TABLE SSDB_PROD.LR_STRATEGY.nl_scratch_v2 AS"), perm[0][:80]
     assert not re.search(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|MERGE|GRANT)\b", body, re.I)
-    assert all(re.match(r"(USE|CREATE OR REPLACE TEMPORARY TABLE tmp10_\w+ AS|CREATE OR REPLACE TABLE|SELECT)\b", s) for s in stmts)
+    assert all(re.match(r"(USE|CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD\.LR_STRATEGY\.tmp10_\w+ AS|CREATE OR REPLACE TABLE|SELECT)\b", s) for s in stmts)
     assert FAKE["SSDB_PROD.LR_STRATEGY.nl_scratch_v2"] != FAKE["SSDB_PROD.LR_STRATEGY.nl_scratch"]
 
 

@@ -124,8 +124,9 @@ VALUES = [  # (pattern, replacement) for the literals: the code letters only aft
 
 def to_fake(sql, fake=None):
     """The file's text with every real name and literal swapped for its made-up one (tables / columns by whole word, the
-    longest first, so a full table path wins over the bare names inside it)."""
+    longest first, so a full table path wins over the bare names inside it; the SSDB_PROD.LR_STRATEGY. prefix of a temporary table is dropped)."""
     fake = fake or FAKE
+    sql = re.sub(r"SSDB_PROD\.LR_STRATEGY\.(tmp\w*)", r"\1", sql)  # temporary tables: the schema path is dropped (DuckDB keeps them in its temp catalog)
     for pat, rep in VALUES:
         sql = re.sub(pat, rep, sql)
     names = "|".join(re.escape(n) for n in sorted(fake, key=len, reverse=True))
@@ -402,7 +403,7 @@ def test_the_file_only_reads():
     sql = open(SQL_FILE, encoding="utf-8").read()
     body = "\n".join(l for l in sql.splitlines() if not l.strip().startswith("--"))
     for s in split(body):
-        assert re.match(r"(CREATE OR REPLACE TEMPORARY TABLE tmp_\w+ AS|SELECT)\b", s), s[:80]
+        assert re.match(r"(CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD\.LR_STRATEGY\.tmp_\w+ AS|SELECT)\b", s), s[:80]
     assert not re.search(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|MERGE|GRANT|USE)\b", body, re.I)
     assert split(body)[-1].startswith("SELECT"), "one result: the file ends in the one query"
     assert not any(s.startswith("SELECT") for s in split(body)[:-1]), "no other statement returns rows"

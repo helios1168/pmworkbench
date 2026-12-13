@@ -752,7 +752,7 @@ def test_the_file_only_reads():
     body = body_of(SQL_FILE)
     stmts = M.split(body)
     for s in stmts:
-        assert re.match(r"(CREATE OR REPLACE TEMPORARY TABLE tmp3?_\w+ AS|SELECT)\b", s), s[:80]
+        assert re.match(r"(CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD\.LR_STRATEGY\.tmp3?_\w+ AS|SELECT)\b", s), s[:80]
     assert not re.search(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|MERGE|GRANT|USE)\b", body, re.I)
     assert stmts[-1].startswith("SELECT"), "one result: the file ends in the one query"
     assert not any(s.startswith("SELECT") for s in stmts[:-1]), "no other statement returns rows"
@@ -761,7 +761,7 @@ def test_the_file_only_reads():
 
 def test_the_shared_steps_have_the_text_of_02():
     def named(path):
-        return {re.match(r"CREATE OR REPLACE TEMPORARY TABLE (\w+) AS", s).group(1): re.sub(r"\s+", " ", s)
+        return {re.match(r"CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD\.LR_STRATEGY\.(\w+) AS", s).group(1): re.sub(r"\s+", " ", s)
                 for s in M.split(body_of(path)) if s.startswith("CREATE OR REPLACE TEMPORARY TABLE")}
 
     a, b = named(SQL_02), named(SQL_FILE)
@@ -772,5 +772,5 @@ def test_the_shared_steps_have_the_text_of_02():
 def test_the_pull_date_is_one_literal_at_the_top():
     body = body_of(SQL_FILE)
     assert body.count("2026-12-11") == 1, "the pull date is written once"
-    assert M.split(body)[0].startswith("CREATE OR REPLACE TEMPORARY TABLE tmp3_param AS")
+    assert M.split(body)[0].startswith("CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp3_param AS")
     assert "CAST('2026-12-11' AS DATE) AS PULL_DATE" in M.split(body)[0]
