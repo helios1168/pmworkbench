@@ -3,6 +3,8 @@
 [keys.normal]
 F5 = [':write', ':sh .\.venv\Scripts\python.exe tools\run_sql.py %{buffer_name}']
 F6 = ':pipe .\.venv\Scripts\python.exe tools\run_sql.py --stdin'
+# F7: save an Outlook draft with data\safe\last.csv attached (never sends; recipient from data\safe\mail_to.txt)
+F7 = ':sh powershell -NoProfile -ExecutionPolicy Bypass -File tools\draft_mail.ps1'
 
 [keys.select]
 F6 = ':pipe .\.venv\Scripts\python.exe tools\run_sql.py --stdin'
