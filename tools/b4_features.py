@@ -84,6 +84,7 @@ PROXY = ("issue-rate proxy for new money: issues of the same company / plan (lev
          "+/-30-day window around the OOS date; not a quoted or competitor rate, and not the initial date; thin where NM2_ISSUE_N is small")
 EXISTING = {("R", "I"): "DROP", ("R", "NB"): "NG2_BAND", ("R", "N"): "NG2", ("R", "TR"): "RG", ("I", "TI"): "IG_EFF", ("NB", "TR"): "NMS_BAND"}
 WIDE, NARROW = ("range", -4.0, 4.0, 0.5), ("range", -2.0, 2.0, 0.25)  # (kind, lo, hi, step)
+PRODUCT_BINS = {"IG_X_NGB": ("range", -16.0, 16.0, 2.0), "DROP_X_NGB": ("range", -16.0, 16.0, 2.0), "R_X_NB": ("range", 0.0, 36.0, 3.0)}  # pp^2
 
 
 def _feats():
@@ -119,12 +120,13 @@ def _feats():
         guard=f"null where NB < {REL_FLOOR} pp (safe ratio)", rationale="renewal rate as a multiple of the benchmark", limitation=PROXY)
     add("BELOW_NB", "transform", "1 if NG2_BAND < 0 else 0", ["NG2_BAND"], lambda V: (V["NG2_BAND"] < 0).astype(float).where(V["NG2_BAND"].notna()),
         s("NG2_BAND"), ("levels",), units="flag", rationale="threshold at zero: renewal below the benchmark")
-    add("NGB_SQ", "transform", "NG2_BAND ^ 2", ["NG2_BAND"], lambda V: V["NG2_BAND"] ** 2, s("NG2_BAND"), units="pp^2", rationale="quadratic term")
+    add("NGB_SQ", "transform", "NG2_BAND ^ 2", ["NG2_BAND"], lambda V: V["NG2_BAND"] ** 2, s("NG2_BAND"), ("range", 0.0, 16.0, 2.0), units="pp^2",
+        rationale="quadratic term")
     add("NGB_HINGE", "transform", f"max(NG2_BAND - ({KNOT}), 0)", ["NG2_BAND"], lambda V: (V["NG2_BAND"] - KNOT).clip(lower=0), s("NG2_BAND"),
-        rationale=f"linear spline, knot at {KNOT} pp (slope change above the knot)")
+        ("range", 0.0, 4.0, 0.5), rationale=f"linear spline, knot at {KNOT} pp (slope change above the knot)")
     for fid, x, y in (("IG_X_NGB", "IG_EFF", "NG2_BAND"), ("DROP_X_NGB", "DROP", "NG2_BAND"), ("R_X_NB", "R", "NB")):
-        add(fid, "interaction", f"{x} * {y}", [x, y], lambda V, x=x, y=y: V[x] * V[y], s(x, y), units="pp^2",
-            rationale="two-rate product (heatmaps cover the selected pairs)", limitation=PROXY if y == "NB" else "")
+        add(fid, "interaction", f"{x} * {y}", [x, y], lambda V, x=x, y=y: V[x] * V[y], s(x, y), PRODUCT_BINS[fid], units="pp^2",
+            rationale="two-rate product (heatmaps of its two factors cover the selected pairs)", limitation=PROXY if y == "NB" else "")
     return F
 
 

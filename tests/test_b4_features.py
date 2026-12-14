@@ -283,3 +283,18 @@ def test_no_min_max_label_or_key_and_repeatable():
             assert not re.search(r"(^|_)(min|max|minimum|maximum)(_|$)", metric), metric
             assert not re.search(r"coh\d", item + col + value) and "POLICY_NUM" not in item + col
     assert bf.build(df) == out  # no randomness
+
+
+def test_derived_terms_have_bins_observed_rows_and_distributions():
+    df, out = built()
+    f, o, s = idx(out["features.csv"]), idx(out["observed.csv"]), idx(out["support.csv"])
+    V, _ = bf.evaluate(df)
+    for fid in ("NGB_SQ", "NGB_HINGE", "IG_X_NGB", "DROP_X_NGB", "R_X_NB"):
+        src = bf.FEATS[fid]["src"]
+        assert f[("FEATURE", fid, src, "graph")] == "1", fid
+        bins = [k for k in f if k[0] == "BIN" and k[1].startswith(fid + "|") and k[3] == "n"]
+        assert len(bins) >= 2 and sum(int(f[k]) for k in bins) == int(V[fid].notna().sum()), fid  # the bins partition the non-null units
+        n = sum(int(v) for k, v in o.items() if k[0] == "OBS_ALL" and k[1].startswith(fid + "|all|") and k[2] == "LAPSE_90" and k[3] == "n")
+        assert n == int(df["LAPSE_90"].notna().sum()), fid  # every unit is in a bin or the null label
+        assert any(k[0] == "OBS_OOS_YEAR" and k[1].startswith(fid + "|") for k in o) and (("DIST", f"{fid}|all", fid, "p50") in s), fid
+    assert not any(k[0] == "BIN" and k[1].startswith("NGB_SQ|") and k[3] == "bin_lo" and float(f[k]) < 0 for k in f)  # a square starts at 0

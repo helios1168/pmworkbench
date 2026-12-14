@@ -22,6 +22,7 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
 sys.path.insert(0, HERE)
+import b4_features as bf  # noqa: E402
 import b4_models as b4  # noqa: E402
 import batch3  # noqa: E402
 import fit_e  # noqa: E402
@@ -107,15 +108,16 @@ def test_sim_rate_algebra_is_consistent():
 
 
 def test_derive_values_guards_and_shift_rebuild():
-    d = pd.DataFrame({"NG2_BAND": [-2.0, -1.0, 0.0, 1.5, np.nan], "IG_EFF": 1.0, "DROP": [0.5, 1.0, -1.0, 2.0, 1.0], "POLICY_INITIAL_CREDITING_RATE": [4.0, 0.0, -1.0, 2.0, 1.0],
-                      "POLICY_RENEWAL_CREDITING_RATE": [3.0, 3.0, 3.0, 3.0, 3.0], "NM2_BAND_RATE": [2.0, 0.0, -2.0, 1.0, 1.0], "RG": 1.0, "LOG_AV": 10.0})
+    d = pd.DataFrame({"NG2_BAND": [-2.0, -1.0, 0.0, 1.5, np.nan], "IG_EFF": 1.0, "DROP": [0.5, 1.0, -1.0, 2.0, 1.0], "POLICY_INITIAL_CREDITING_RATE": [4.0, 0.0, -1.0, 2.0, 0.5],
+                      "POLICY_RENEWAL_CREDITING_RATE": [3.0, 3.0, 3.0, 3.0, 3.0], "NM2_BAND_RATE": [2.0, 0.0, -2.0, 1.0, 0.5], "RG": 1.0, "LOG_AV": 10.0})
     b4.derive(d)
-    assert d["ABS_NGB"].tolist()[:4] == [2, 1, 0, 1.5] and d["POS_NGB"].tolist()[:4] == [0, 0, 0, 1.5] and d["NEG_NGB"].tolist()[:4] == [2, 1, 0, 0]
-    assert (d["POS_NGB"] + d["NEG_NGB"]).tolist()[:4] == d["ABS_NGB"].tolist()[:4] and d["NGB_SQ"].tolist()[:4] == [4, 1, 0, 2.25]
+    assert d["ABS_NGB"].tolist()[:4] == [2, 1, 0, 1.5] and d["POS_NGB"].tolist()[:4] == [0, 0, 0, 1.5] and d["NEG_NGB"].tolist()[:4] == [-2, -1, 0, 0]  # signed: min(NG2_BAND, 0)
+    assert (d["POS_NGB"] + d["NEG_NGB"]).tolist()[:4] == d["NG2_BAND"].tolist()[:4] and d["NGB_SQ"].tolist()[:4] == [4, 1, 0, 2.25]  # the two parts sum to NG2_BAND
     assert d["NGB_HINGE"].tolist()[:4] == [0, 0, 1, 2.5] and d["BELOW_NB"].tolist()[:4] == [1, 1, 0, 0] and np.isnan(d["BELOW_NB"][4])
-    assert d["IG_X_NGB"].tolist()[:4] == [-2, -1, 0, 1.5] and d["R_X_NB"].tolist() == [6, 0, -6, 3, 3] and d["RG_X_LOGAV"].tolist() == [10] * 5
-    assert d["REL_DROP"][0] == 0.125 and np.isnan(d["REL_DROP"][1]) and np.isnan(d["REL_DROP"][2]) and d["REL_DROP"][3] == 1  # initial rate <= 0: null
-    assert d["R_OVER_NB"][0] == 1.5 and np.isnan(d["R_OVER_NB"][1]) and np.isnan(d["R_OVER_NB"][2])  # benchmark rate <= 0: null
+    assert d["IG_X_NGB"].tolist()[:4] == [-2, -1, 0, 1.5] and d["R_X_NB"].tolist() == [6, 0, -6, 3, 1.5] and d["RG_X_LOGAV"].tolist() == [10] * 5
+    # safe ratios: null below the 0.5 pp floor (zero, negative), kept at the floor
+    assert d["REL_DROP"][0] == 0.125 and np.isnan(d["REL_DROP"][1]) and np.isnan(d["REL_DROP"][2]) and d["REL_DROP"][3] == 1 and d["REL_DROP"][4] == 2
+    assert d["R_OVER_NB"][0] == 1.5 and np.isnan(d["R_OVER_NB"][1]) and np.isnan(d["R_OVER_NB"][2]) and d["R_OVER_NB"][3] == 3 and d["R_OVER_NB"][4] == 6
     spec = b4.mk("planned", "t", ["IG_EFF", "RG", "NG2_BAND", "NGB_SQ", "NGB_HINGE", "DROP_X_NGB", "LOG_AV"], cat=["TERM"])
     d["TERM"] = ["3", "5", "3", "5", "3"]
     X0, X1 = b4.xdesign(d, spec, list(range(8)), None), b4.xdesign(d, spec, list(range(8)), b4.shift_of("R_alone", 1.0))
@@ -354,7 +356,7 @@ def test_models_are_written_from_their_specs():
     assert all(mval(k, "version") == b4.VERSION for k in ("E10", "X_QUAD"))
     t = built()["terms.csv"]
     tv = lambda model, term, metric: val(t, model, term, [r[2] for r in t if r[0] == model and r[1] == term][0], metric)
-    assert tv("X_QUAD", "NGB_SQ", "formula") == "NG2_BAND^2" and tv("X_QUAD", "NGB_SQ", "role") == "rate_term" and tv("E10", "RG", "status") == "kept"
+    assert tv("X_QUAD", "NGB_SQ", "formula") == bf.FEATS["NGB_SQ"]["formula"] and tv("X_QUAD", "NGB_SQ", "role") == "rate_term" and tv("E10", "RG", "status") == "kept"
     assert tv("E10", "PRODUCT=" + next(r[1].split("=")[1] for r in t if r[0] == "E10" and r[1].startswith("PRODUCT=")), "role") == "fixed_effect"
     assert tv("I_AV", "RG:AVBAND=2_25k_to_50k", "role") == "rate_interaction" and tv("I_AV", "RG:AVBAND=2_25k_to_50k", "reference") == "1_lt_25k"
     term = next(r[1] for r in t if r[0] == "E10" and r[1].startswith("TERM="))

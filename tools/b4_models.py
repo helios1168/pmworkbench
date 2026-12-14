@@ -62,6 +62,7 @@ from scipy.stats import chi2, norm
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import b4_features as bf  # noqa: E402
 import batch3  # noqa: E402
 import fit_e  # noqa: E402
 
@@ -80,28 +81,22 @@ SHIFT_VARS = {"R_alone": RENEW, "RG_only": ("RG",), "NGB_only": ("NG2_BAND",)}
 FE_VARS = ("PRODUCT", "OOS_QUARTER", "OOS_MONTH", "PROD_QTR", "AVBAND")
 REQUIRED = sorted({"IG_EFF", "RG", "NG2", "NG2_BAND", "NMS_BAND", "DROP", "POLICY_INITIAL_CREDITING_RATE", "POLICY_RENEWAL_CREDITING_RATE", "NM2_BAND_RATE",
                    "NM2_BAND_LEVEL", "NM2_ISSUE_N", "OOS_YEAR", "LOG_AV", AV, "LAPSE_90", "COHORT", "OOS_MONTH", "AVBAND"} | set(fit_e.CAT))
-DERIVED = {  # name: (formula, unit); recomputed by derive() after every shift
-    "ABS_NGB": ("abs(NG2_BAND)", "pp"), "POS_NGB": ("max(NG2_BAND, 0)", "pp"), "NEG_NGB": ("max(-NG2_BAND, 0)", "pp"),
-    "NGB_SQ": ("NG2_BAND^2", "pp^2"), "NGB_HINGE": ("max(NG2_BAND + 1, 0), knot at -1 pp", "pp"), "BELOW_NB": ("1 if NG2_BAND < 0 else 0", "indicator"),
-    "IG_X_NGB": ("IG_EFF * NG2_BAND", "pp^2"), "DROP_X_NGB": ("DROP * NG2_BAND", "pp^2"),
-    "R_X_NB": ("POLICY_RENEWAL_CREDITING_RATE * NM2_BAND_RATE", "pp^2"),
-    "REL_DROP": ("DROP / POLICY_INITIAL_CREDITING_RATE, null where the initial rate <= 0", "ratio"),
-    "R_OVER_NB": ("POLICY_RENEWAL_CREDITING_RATE / NM2_BAND_RATE, null where the benchmark rate <= 0", "ratio"),
-    "RG_X_LOGAV": ("RG * LOG_AV", "pp x log"), "NGB_X_LOGAV": ("NG2_BAND * LOG_AV", "pp x log")}
+SHARED = ("ABS_NGB", "POS_NGB", "NEG_NGB", "NGB_SQ", "NGB_HINGE", "BELOW_NB", "IG_X_NGB", "DROP_X_NGB", "R_X_NB", "REL_DROP", "R_OVER_NB")  # b4_features' own definitions
+DERIVED = {**{k: (bf.FEATS[k]["formula"], bf.FEATS[k]["units"]) for k in SHARED},  # name: (formula, unit); recomputed by derive() after every shift
+           "RG_X_LOGAV": ("RG * LOG_AV", "pp x log"), "NGB_X_LOGAV": ("NG2_BAND * LOG_AV", "pp x log")}
 BASE_COLS = set(RENEW) | {"IG_EFF", "POLICY_INITIAL_CREDITING_RATE", "NM2_BAND_RATE", "LOG_AV"}
 lg = lambda z: 1 / (1 + np.exp(-z))
 fmt = fit_e.fmt
 
 
 def derive(d):
-    """Add (or recompute, in place) the derived rate terms of DERIVED on frame d. Guards: ratios are null where the denominator is not positive."""
-    n, i, r, nb = d["NG2_BAND"], d["POLICY_INITIAL_CREDITING_RATE"], d["POLICY_RENEWAL_CREDITING_RATE"], d["NM2_BAND_RATE"]
-    d["ABS_NGB"], d["POS_NGB"], d["NEG_NGB"] = n.abs(), n.clip(lower=0), (-n).clip(lower=0)
-    d["NGB_SQ"], d["NGB_HINGE"] = n ** 2, (n + 1).clip(lower=0)
-    d["BELOW_NB"] = (n < 0).astype(float).where(n.notna())
-    d["IG_X_NGB"], d["DROP_X_NGB"], d["R_X_NB"] = d["IG_EFF"] * n, d["DROP"] * n, r * nb
-    d["REL_DROP"], d["R_OVER_NB"] = (d["DROP"] / i).where(i > 0), (r / nb).where(nb > 0)
-    d["RG_X_LOGAV"], d["NGB_X_LOGAV"] = d["RG"] * d["LOG_AV"], n * d["LOG_AV"]
+    """Add (or recompute, in place) the derived rate terms of DERIVED on frame d. The shared transforms are b4_features' functions (one definition: signed NEG_NGB,
+    ratios null where the denominator is under REL_FLOOR); only the two size products are local."""
+    V = {"R": d["POLICY_RENEWAL_CREDITING_RATE"], "I": d["POLICY_INITIAL_CREDITING_RATE"], "NB": d["NM2_BAND_RATE"], "NG2_BAND": d["NG2_BAND"], "DROP": d["DROP"],
+         "IG_EFF": d["IG_EFF"]}
+    for k in SHARED:
+        d[k] = bf.FEATS[k]["fn"](V).astype("float64")
+    d["RG_X_LOGAV"], d["NGB_X_LOGAV"] = d["RG"] * d["LOG_AV"], d["NG2_BAND"] * d["LOG_AV"]
     return d
 
 
