@@ -149,32 +149,31 @@ def test_a_cell_under_ten_units_returns_n_only_and_the_minimum_is_a_parameter_se
 
 def test_i5_quantiles_of_the_differences_by_oos_year():
     b = block("I5_PCTL", "NM2_MINUS_TSY_1Y|oos_year|2022")  # ten values of 0.5, the two level-0 units have none
-    assert b == {"n": "10", "min": "0.5000", "p10": "0.5000", "p25": "0.5000", "p50": "0.5000", "p75": "0.5000", "p90": "0.5000", "max": "0.5000"}, b
+    assert b == {"n": "10", "p10": "0.5000", "p25": "0.5000", "p50": "0.5000", "p75": "0.5000", "p90": "0.5000"}, b
     c = block("I5_PCTL", "NM2_MINUS_TSY_1Y|oos_year|2023")  # nine of 0.5 and 0.6
-    assert (c["n"], c["min"], c["p50"], c["p90"], c["max"]) == ("10", "0.5000", "0.5000", "0.5100", "0.6000"), c
+    assert (c["n"], c["p50"], c["p90"]) == ("10", "0.5000", "0.5100"), c
     d = block("I5_PCTL", "NM2_MINUS_V4|oos_year|2023")  # 0 (D) and nine of 0.3 (B): p10 is 0.9 of the way from 0 to 0.3
-    assert (d["n"], d["min"], d["p10"], d["p25"], d["p90"], d["max"]) == ("10", "0.0000", "0.2700", "0.3000", "0.3000", "0.3000"), d
+    assert (d["n"], d["p10"], d["p25"], d["p90"]) == ("10", "0.2700", "0.3000", "0.3000"), d
     e = block("I5_PCTL", "NM2_MINUS_V4|oos_year|2022")  # nine of 0 and one of 1e-8: all 0.0000 at 4 places
-    assert (e["n"], e["min"], e["max"]) == ("10", "0.0000", "0.0000"), e
+    assert (e["n"], e["p10"], e["p90"]) == ("10", "0.0000", "0.0000"), e
     f = block("I5_PCTL", "NM2_BAND_MINUS_V4|oos_year|2022")
-    assert (f["n"], f["min"], f["p50"], f["max"]) == ("10", "-0.2000", "-0.2000", "-0.2000"), f
+    assert (f["n"], f["p10"], f["p50"]) == ("10", "-0.2000", "-0.2000"), f
     assert block("I5_PCTL", "NM2_BAND_MINUS_V4|oos_year|2023") == {"n": "9"}, "nine values: n only"
     g = block("I5_PCTL", "NM2_BAND_MINUS_V4|oos_year|2023", 1)
-    assert (g["n"], g["min"], g["max"]) == ("9", "0.5000", "0.5000"), g
+    assert (g["n"], g["p10"], g["p90"]) == ("9", "0.5000", "0.5000"), g
     assert block("I5_PCTL", "NM2_BAND_MINUS_TSY_1Y|oos_year|2022")["p50"] == "0.3000"
     items = [r[1] for r in result()[1] if r[0] == "I5_PCTL" and r[3] == "n"]
     assert items == [f"{m}|oos_year|{y}" for m in ("NM2_MINUS_TSY_1Y", "NM2_BAND_MINUS_TSY_1Y", "NM2_MINUS_V4", "NM2_BAND_MINUS_V4") for y in (2022, 2023)], items
+    for mn in (None, 1):
+        assert not {r[3] for r in result(mn)[1] if r[0] == "I5_PCTL"} & {"min", "max"}, "no minimum or maximum"
+        assert {r[3] for r in result(mn)[1] if r[0] == "I5_PCTL"} == ({"n", "p10", "p25", "p50", "p75", "p90"})
 
 
-def test_i6_share_of_units_where_the_two_new_money_rates_are_equal():
-    assert block("I6_EQUAL_TO_V4", "all") == {"n": "20"}, "the level breakdown has a group of 9: the total is n only"
-    assert block("I6_EQUAL_TO_V4", "all", 1) == {"n": "20", "equal_count": "11", "share_equal": "0.5500"}  # 10 + 1 of 20 units with both rates
+def test_i6_share_of_units_where_the_two_new_money_rates_are_equal_overall_and_by_oos_year():
+    assert block("I6_EQUAL_TO_V4", "all") == {"n": "20", "equal_count": "11", "share_equal": "0.5500"}  # 10 + 1 of 20 units with both rates
     assert block("I6_EQUAL_TO_V4", "oos_year|2022") == {"n": "10", "equal_count": "10", "share_equal": "1.0000"}, "4.40000001 equals 4.4 at 4 places"
     assert block("I6_EQUAL_TO_V4", "oos_year|2023") == {"n": "10", "equal_count": "1", "share_equal": "0.1000"}
-    assert block("I6_EQUAL_TO_V4", "level|1") == {"n": "11"}, "11 units but level 2 has 9: n only for both levels"
-    assert block("I6_EQUAL_TO_V4", "level|1", 1) == {"n": "11", "equal_count": "11", "share_equal": "1.0000"}
-    assert block("I6_EQUAL_TO_V4", "level|2") == {"n": "9"}, "under 10 units: n only"
-    assert block("I6_EQUAL_TO_V4", "level|2", 1) == {"n": "9", "equal_count": "0", "share_equal": "0.0000"}
+    assert {r[1] for r in result()[1] if r[0] == "I6_EQUAL_TO_V4"} == {"all", "oos_year|2022", "oos_year|2023"}, "no breakdown by level"
 
 
 def split_data(**second):
@@ -198,20 +197,11 @@ def test_singleton_by_oos_year_cannot_be_recovered_from_i1_and_i2():  # 10 + 1 s
     assert {r[3] for r in result(None, data, "year_split")[1] if r[0] == "I2_NG2_BY_OOS_YEAR"} == {"n"}
 
 
-def test_singleton_by_oos_year_cannot_be_recovered_from_the_i6_total():  # 10 + 1 split of 11 units with both rates
+def test_a_year_cell_under_min_n_suppresses_equal_count_on_every_i6_line_including_overall():  # 10 + 1 split of 11 units with both rates
     data = split_data(m_release=D(2023, 6, 1))
     only_n(data, "year_split", "I6_EQUAL_TO_V4", ["oos_year|2022", "oos_year|2023", "all"])  # all: 10 equal of 11, the 10-group: 10 equal
     assert block("I6_EQUAL_TO_V4", "all", None, data, "year_split") == {"n": "11"}
-    assert block("I6_EQUAL_TO_V4", "level|1", None, data, "year_split")["equal_count"] == "10", "one group of 11 in its breakdown: published"
-
-
-def test_singleton_by_level_cannot_be_recovered_from_the_i6_total_or_the_level_counts():
-    data = split_data(NM2_MATCH_LEVEL=2)
-    only_n(data, "level_split", "I6_EQUAL_TO_V4", ["level|1", "level|2", "all"])
-    assert block("I6_EQUAL_TO_V4", "oos_year|2022", None, data, "level_split") == {"n": "11", "equal_count": "10", "share_equal": "0.9091"}, \
-        "the year breakdown has one group of 11: published"
-    # the same split with MIN_N 1: nothing is small, everything is published
-    assert block("I6_EQUAL_TO_V4", "all", 1, data, "level_split")["equal_count"] == "10"
+    assert block("I6_EQUAL_TO_V4", "all", 1, data, "year_split")["equal_count"] == "10", "with MIN_N 1 nothing is small"
 
 
 def test_the_file_only_reads_has_full_paths_and_ends_in_one_result():
