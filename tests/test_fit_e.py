@@ -1,0 +1,217 @@
+"""
+test_fit_e.py -- `tools/fit_e.py` on simulated data, no database.
+
+The frame is simulated with known coefficients (IG_EFF 0.5, RG -0.4, LOG_AV 0.3, product and quarter effects) and put through
+prepare() and the fitting functions as the script does after the pull. The pull's SQL is run on a made-up table in DuckDB (names
+swapped) as a smoke test of its syntax and of the selection, AGE80, quarter and month columns. Checked: estimates close to the
+truth, the AME against the truth, the disclosure rule (coefficient levels and calibration cells), a singular model recorded
+while the next one is fitted, the zip's four files and layout, and that no row-level value is in them.
+Run: `uv run --no-project --python <venv python> --with duckdb --with pandas --with statsmodels python tests/run_all.py`.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import os
+import sys
+import tempfile
+import zipfile
+from decimal import Decimal
+
+import numpy as np
+import pandas as pd
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import fit_e  # noqa: E402
+
+TRUE = {"IG_EFF": 0.5, "RG": -0.4, "LOG_AV": 0.3}
+PROD = {"P1": 0.0, "P2": 0.5, "P3": -0.4, "P4": 0.2}
+QTR = {"2022Q1": 0.0, "2022Q2": 0.3, "2022Q3": -0.2, "2022Q4": 0.1}
+_cache = {}
+
+
+def sim(n=30000, seed=7):
+    """Raw frame (the SQL_DATA columns) and the true probabilities. 5 units of company C3 and 3 units with an extreme RG are added."""
+    rng = np.random.default_rng(seed)
+    ig = rng.normal(3, 1, n)
+    rg = 0.5 * ig + rng.normal(2.5, 1, n)
+    rg[:3] = 15.2
+    av = np.exp(rng.uniform(9, 12, n)) - 1
+    prod = rng.choice(list(PROD), n)
+    qtr = rng.choice(list(QTR), n)
+    month = np.array([f"2022{3 * (int(q[-1]) - 1) + rng.integers(1, 4):02d}" for q in qtr])
+    cmp_ = rng.choice(["C1", "C2"], n)
+    cmp_[:5] = "C3"
+    eta = (-4.5 + TRUE["IG_EFF"] * ig + TRUE["RG"] * rg + TRUE["LOG_AV"] * np.log1p(av) + np.array([PROD[p] for p in prod])
+           + np.array([QTR[q] for q in qtr]) + 0.2 * (cmp_ == "C2"))
+    p = 1 / (1 + np.exp(-eta))
+    lapse = (rng.random(n) < p).astype(float)
+    exch = lapse * (rng.random(n) < 0.4)
+    death = ((rng.random(n) < 0.02) & (lapse == 0)).astype(float)
+    match = rng.choice([1, 2, 3], n)
+    df = pd.DataFrame({
+        "IG_EFF": ig, "RG": rg, "NG": np.where(match < 3, rg + rng.normal(0, 0.5, n), np.nan), "OUT_OF_SURRENDER_ACCOUNT_VALUE": av,
+        "SURRENDER_CHARGE_PERIOD": rng.choice([3, 5], n), "CMP_SHORT_NAME": cmp_, "Q_NQ_IND": rng.choice(["Q", "N"], n),
+        "INITIAL_ROW_NULL_CODE": rng.choice([0, 1], n, p=[0.9, 0.1]), "DIST_CH": rng.choice(["D1", "D2", None], n),
+        "PROD_DESC_SHORT": prod, "NM_MATCH_LEVEL": match, "LAPSE_90": lapse, "EXCHANGE_90": exch, "CASH_90": lapse - exch,
+        "DEATH_90": death, "ANNUIT_90": 0.0, "AGE80": rng.choice([0, 1], n), "OOS_QUARTER": qtr, "OOS_MONTH": month})
+    return df, p
+
+
+def fitted():
+    if "fit" not in _cache:
+        raw, p = sim()
+        df = fit_e.prepare(raw)
+        _cache["fit"] = (raw, p, df, fit_e.fit_all(df))
+    return _cache["fit"]
+
+
+def val(rows, model, item, col, metric):
+    got = [r[4] for r in rows if r[0] == model and r[1] == item and r[2] == col and r[3] == metric]
+    assert len(got) == 1, (model, item, col, metric, got)
+    return got[0]
+
+
+def test_estimates_near_truth():
+    _, _, _, (coef, met, _) = fitted()
+    for k, t in TRUE.items():
+        assert abs(float(val(coef, "E1", k, fit_e.SRC.get(k, k), "estimate")) - t) < 0.1, k
+        assert float(val(coef, "E1", k, fit_e.SRC.get(k, k), "se")) > 0
+    pe = {r[1]: float(r[4]) for r in coef if r[0] == "E1" and r[1].startswith("PRODUCT=") and r[3] == "estimate"}
+    ref = ({f"PRODUCT={p}" for p in PROD} - set(pe)).pop()
+    tr = lambda k: PROD[k.split("=")[1]] - PROD[ref.split("=")[1]]
+    assert pe and all(abs(v - tr(k)) < 0.2 for k, v in pe.items()), (pe, ref)
+    qe = {r[1]: float(r[4]) for r in coef if r[0] == "E1" and r[1].startswith("OOS_QUARTER=") and r[3] == "estimate"}
+    qref = ({f"OOS_QUARTER={q}" for q in QTR} - set(qe)).pop()
+    assert all(abs(v - (QTR[k.split("=")[1]] - QTR[qref.split("=")[1]])) < 0.2 for k, v in qe.items()), qe
+    assert {r[0] for r in met if r[3] == "status"} == set(fit_e.MODELS)
+    assert all(r[4] == "ok" for r in met if r[3] == "status"), [r for r in met if r[3] == "status"]
+
+
+def test_ame_matches_truth():
+    _, p, df, (_, met, _) = fitted()
+    for v, b in (("RG", TRUE["RG"]), ("IG_EFF", TRUE["IG_EFF"])):
+        est, se = float(val(met, "E1", "ame_x100", v, "estimate")), float(val(met, "E1", "ame_x100", v, "se"))
+        assert abs(est - 100 * b * np.mean(p * (1 - p))) < 0.8, (v, est)
+        assert 0 < se < 1
+    assert not [r for r in met if r[0] == "E6" and r[1] == "ame_x100"]  # bucket dummies: no linear term
+    assert val(met, "E8", "ame_x100", "NG", "estimate") and not [r for r in met if r[0] == "E8" and r[2] == "RG" and r[1] == "ame_x100"]
+    assert {r[2] for r in met if r[0] == "E9" and r[1] == "ame_x100"} == {"IG_EFF", "RG", "NG"}
+
+
+def test_model_rows_and_drops():
+    raw, _, df, (coef, met, _) = fitted()
+    n = len(df)
+    assert int(val(met, "E1", "fit", "", "n")) + int(val(met, "E1", "fit", "", "dropped")) == n
+    assert int(val(met, "E1", "fit", "", "dropped")) == 0  # a null channel is 'missing', not a drop
+    assert int(val(met, "E5x", "fit", "", "excluded")) == int((df["Q_NQ_IND"] != "N").sum())
+    assert int(val(met, "E7", "fit", "", "excluded")) == int((df["DEATH_90"] == 1).sum())
+    assert int(val(met, "E8", "fit", "", "excluded")) == int((df["NM_MATCH_LEVEL"] == 3).sum())
+    assert {r[1] for r in coef if r[0] == "E1" and r[1].startswith("CHANNEL=")} & {"CHANNEL=missing", "CHANNEL=D1", "CHANNEL=D2"}
+    assert not [r for r in coef if r[0] == "E5x" and r[1].startswith("Q_NQ_IND")]  # one level: no dummy
+
+
+def test_disclosure():
+    _, _, _, (coef, _, cal) = fitted()
+    small = [r for r in coef if r[0] == "E1" and r[1] == "CMP_SHORT_NAME=C3"]
+    assert [(r[3], r[4]) for r in small] == [("n", "5")], small
+    big = [r for r in coef if r[0] == "E1" and r[1] in ("CMP_SHORT_NAME=C1", "CMP_SHORT_NAME=C2")]  # one of them is the reference
+    assert {r[3] for r in big} == {"n", "estimate", "se", "z", "p", "ci_low", "ci_high"}
+    cell = [r for r in cal if r[0] == "E1" and r[1] == "15.00" and r[2] == "RG"]
+    assert [(r[3], r[4]) for r in cell] == [("n", "3")], cell
+    full = [r for r in cal if r[0] == "E1" and r[2] == "RG" and r[1] == "2.50"]
+    assert {r[3] for r in full} == {"n", "mean_predicted", "actual_rate"}
+    assert {r[0] for r in cal} == {"E1", "E8", "E9"}
+    assert {r[2] for r in cal if r[0] == "E1"} == {"RG", "NG"}
+    t = fit_e.term10_rows(7, 2)
+    assert t == [("TERM10", "population", "SURRENDER_CHARGE_PERIOD", "n", "7")]
+    assert fit_e.term10_rows(50, 5)[1][4] == "0.1000"
+
+
+def test_singular_is_recorded_not_raised():
+    raw, _ = sim(4000, seed=3)
+    raw["CMP_SHORT_NAME"] = np.where(raw["PROD_DESC_SHORT"] == "P3", "C2", "C1")  # company dummy = product dummy
+    df = fit_e.prepare(raw)
+    no_cmp = dict(fit_e.E1, cat=[c for c in fit_e.CAT if c != "CMP_SHORT_NAME"])
+    coef, met, _ = fit_e.fit_all(df, {"E1": fit_e.E1, "E2x": no_cmp})
+    assert val(met, "E1", "fit", "", "status") == "singular"
+    assert "rank" in val(met, "E1", "fit", "", "error")
+    assert not [r for r in coef if r[0] == "E1"]
+    assert val(met, "E2x", "fit", "", "status") == "ok" and [r for r in coef if r[0] == "E2x"]
+
+
+def test_separation_is_recorded():
+    raw, _ = sim(3000, seed=5)
+    raw["LAPSE_90"] = (raw["IG_EFF"] > raw["IG_EFF"].median()).astype(float)  # a perfect predictor
+    _, met, _ = fit_e.fit_all(fit_e.prepare(raw), {"E1": fit_e.E1})
+    assert val(met, "E1", "fit", "", "status") in ("separation", "not_converged", "error", "singular"), met
+    assert val(met, "E1", "fit", "", "status") != "ok"
+
+
+def test_prepare_pools_and_converts():
+    n = 300
+    raw = pd.DataFrame({c: [Decimal("1.5")] * n for c in fit_e.NUMERIC})
+    raw["SURRENDER_CHARGE_PERIOD"] = [Decimal(5)] * 150 + [Decimal(7)] * 150
+    raw["AGE80"], raw["INITIAL_ROW_NULL_CODE"] = [Decimal(1)] * n, [Decimal(0)] * n
+    raw["OUT_OF_SURRENDER_ACCOUNT_VALUE"] = [Decimal(0)] * 100 + [Decimal(24999)] * 50 + [Decimal(50000)] * 50 + [Decimal(1000000)] * 50 + [None] * 50
+    raw["DIST_CH"] = ["A"] * 150 + ["B"] * 99 + [None] * 51  # null -> missing (51 < 100 -> other); B has 99 -> other
+    raw["PROD_DESC_SHORT"] = ["X"] * 150 + ["Y"] * 99 + ["Z"] * 51  # per term: X 150 in term 5; Y, Z in term 7: 99 and 51
+    raw["LAPSE_90"] = 0.0
+    df = fit_e.prepare(raw)
+    assert df["IG_EFF"].dtype == float and df["TERM"].iloc[0] == "5"
+    assert set(df["CHANNEL"]) == {"A", "other"}
+    assert df["PRODUCT"].tolist()[:150] == ["X"] * 150 and set(df["PRODUCT"].iloc[150:]) == {"other_term7"}
+    assert df["AVBAND"].iloc[0] == "1_lt_25k" and df["AVBAND"].iloc[100] == "1_lt_25k" and df["AVBAND"].iloc[150] == "3_50k_to_100k"
+    assert df["AVBAND"].iloc[200] == "6_1m_plus" and pd.isna(df["AVBAND"].iloc[250])
+    assert df["LOG_AV"].iloc[0] == 0 and np.isnan(df["LOG_AV"].iloc[250])
+
+
+def test_zip_files_and_no_row_values():
+    raw, _, _, _ = fitted()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = fit_e.run(raw, (4, 1), out_dir=tmp, models={"E1": fit_e.E1, "E2": fit_e.MODELS["E2"]})
+        assert os.path.isabs(path) and os.path.basename(path).startswith("fit_e_") and path.endswith(".zip")
+        with zipfile.ZipFile(path) as z:
+            assert sorted(z.namelist()) == ["calibration.csv", "coefficients.csv", "manifest.csv", "metrics.csv"]
+            tables = {n: list(csv.reader(io.StringIO(z.read(n).decode("utf-8")))) for n in z.namelist()}
+    for name, rows in tables.items():
+        assert rows[0] == fit_e.LAYOUT and all(len(r) == 5 for r in rows), name
+        assert len(rows) < 400  # a long file of aggregates, nowhere near the rows
+    values = {r[4] for rows in tables.values() for r in rows[1:]}
+    row_level = {f"{v:.6g}" for c in ("RG", "IG_EFF", "OUT_OF_SURRENDER_ACCOUNT_VALUE") for v in raw[c].iloc[:200]}
+    assert not values & row_level
+    mf = {(r[1], r[3]): r[4] for r in tables["manifest.csv"][1:]}
+    assert mf[("package", "statsmodels")] not in ("", "not installed") and ("run", "time") in mf and ("script_version", "git_short_hash") in mf
+    t10 = [r for r in tables["metrics.csv"][1:] if r[0] == "TERM10"]
+    assert [(r[3], r[4]) for r in t10] == [("n", "4")]  # under the minimum: n only
+
+
+def test_sql_in_duckdb():
+    import duckdb
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE t4 (IN_FORCE_AT_OOS INT, OOS_BEFORE_2021 INT, SURRENDER_CHARGE_PERIOD INT, OWNER_DATE_OF_BIRTH DATE,
+        POLICY_OUT_OF_SURRENDER_DATE DATE, IG_EFF DOUBLE, RG DOUBLE, NG DOUBLE, OUT_OF_SURRENDER_ACCOUNT_VALUE DOUBLE, CMP_SHORT_NAME VARCHAR,
+        Q_NQ_IND VARCHAR, INITIAL_ROW_NULL_CODE INT, DIST_CH VARCHAR, PROD_DESC_SHORT VARCHAR, NM_MATCH_LEVEL INT, LAPSE_90 INT,
+        EXCHANGE_90 INT, CASH_90 INT, DEATH_90 INT, ANNUIT_90 INT)""")
+    rows = [(1, 0, 5, "1940-06-15", "2022-03-01"), (1, 0, 5, "1942-03-02", "2022-03-01"), (1, 0, 5, None, "2022-08-09"),
+            (1, 0, 10, "1950-01-01", "2022-03-01"), (0, 0, 5, "1950-01-01", "2022-03-01"), (1, 1, 5, "1950-01-01", "2020-03-01"),
+            (1, 0, None, "1950-01-01", "2022-03-01"), (1, 0, 10, "1950-01-01", "2023-01-05")]
+    for r in rows:
+        con.execute("INSERT INTO t4 VALUES (?, ?, ?, ?, ?, 1, 2, 3, 4, 'c', 'Q', 0, 'd', 'p', 1, 1, 0, 1, 0, 0)", list(r))
+    swap = lambda s: s.replace("SSDB_PROD.LR_STRATEGY.nl_scratch_v4", "t4")
+    got = con.execute(swap(fit_e.SQL_DATA)).fetchdf()
+    assert len(got) == 3  # in force, OOS from 2021, term not 10 and not null
+    assert sorted(got["AGE80"].fillna(-1).tolist()) == [-1, 0, 1]
+    assert set(got["OOS_QUARTER"]) == {"2022Q1", "2022Q3"} and set(got["OOS_MONTH"]) == {"202203", "202208"}
+    assert not any("KEY" in c.upper() or "POLICY_NUMBER" in c.upper() for c in got.columns)
+    assert con.execute(swap(fit_e.SQL_TERM10)).fetchone() == (2, 2)
+
+
+def test_null_rows_are_dropped_per_model():
+    raw, _ = sim(3000, seed=11)
+    raw.loc[:49, "OUT_OF_SURRENDER_ACCOUNT_VALUE"] = np.nan
+    raw.loc[40:59, "AGE80"] = np.nan
+    _, met, _ = fit_e.fit_all(fit_e.prepare(raw), {"E1": fit_e.E1, "E2": fit_e.MODELS["E2"]})
+    assert val(met, "E1", "fit", "", "dropped") == "60" and val(met, "E1", "fit", "", "n") == "2940"  # rows 0-59 have a null in E1
+    assert val(met, "E2", "fit", "", "dropped") == "20"  # E2 has no LOG_AV: only the AGE80 nulls
