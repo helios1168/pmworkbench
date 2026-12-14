@@ -1,6 +1,9 @@
 # Creates .venv in this repo if missing and installs requirements.txt into it (what tools\run_sql.py and tools\fit_e.py need).
 # From the repo root:  .\tools\dev\setup_venv.ps1
 # Rerunning is safe: an existing .venv is kept and the pins are installed again. Needs Python 3 on PATH as `python` (or `py`) for the first run.
+# With -Notebook: after the install, registers the .venv's own kernel, makes a NEW live copy of the renewal notebook in data\safe\notebooks (gitignored)
+# and starts JupyterLab on it (browser, token login, loopback only). Rerun the same command to relaunch. Details: README.md.
+param([switch]$Notebook)
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $py = Join-Path $repo ".venv\Scripts\python.exe"
@@ -19,3 +22,9 @@ if ($LASTEXITCODE -ne 0) { throw "the connector does not import (exit $LASTEXITC
 & $py -c "import statsmodels, pandas; print('statsmodels', statsmodels.__version__, 'pandas', pandas.__version__)"
 if ($LASTEXITCODE -ne 0) { throw "statsmodels does not import (exit $LASTEXITCODE)" }
 Write-Output "venv ready: $py"
+if ($Notebook) {
+    & $py -c "import jupyterlab, ipykernel, matplotlib, scipy, numpy; print('jupyterlab', jupyterlab.__version__, 'ipykernel', ipykernel.__version__, 'matplotlib', matplotlib.__version__, 'scipy', scipy.__version__, 'numpy', numpy.__version__)"
+    if ($LASTEXITCODE -ne 0) { throw "the notebook packages do not import (exit $LASTEXITCODE)" }
+    & $py -I (Join-Path $repo "tools\notebook_setup.py")
+    if ($LASTEXITCODE -ne 0) { throw "notebook_setup.py failed (exit $LASTEXITCODE); its message is above" }
+}

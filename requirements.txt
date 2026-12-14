@@ -5,3 +5,9 @@
 snowflake-connector-python==4.8.1
 pandas==3.0.5
 statsmodels==0.15.0
+# -Notebook (JupyterLab for notebooks/renewal_analysis.ipynb; tools/notebook_setup.py): versions the notebook was checked with. numpy and scipy are also what statsmodels runs on.
+jupyterlab==4.7.0
+ipykernel==7.4.0
+matplotlib==3.11.2
+scipy==1.18.1
+numpy==2.5.4
