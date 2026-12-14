@@ -16,19 +16,25 @@ TSY_1Y_AT_OOS) and its Wald test of coef(RG) = -coef(NMS_BAND), D2 (IG_EFF, DROP
 effects), R2 (E10, NM2_BAND_LEVEL = 1), R3 (E10, NM2_ISSUE_N >= 10), X1 / X2 / X2n (E10 on EXCHANGE_90 for Q_NQ_IND = N, CASH_90 all, CASH_90
 for N), X3 / X4 (LAPSE_90 on Q / on N), Y1 / Y2 (E1's spec on EXCHANGE_90 / CASH_90 for N), E1w / E10w (variance weights AV / mean(AV), AV >= 0),
 E1_180 / E10_180 (LAPSE_180 on units with OOS <= TRANSACTION_FEED_DATE - 180 days). Every E10-based fit D1 .. X4, E10w, E10_180 also has
-its E1 twin on exactly the same rows, named <fit>_E1cs. R4 is a weighted least squares on cohort_test x OOS-quarter cells with n >= MIN_N
-(cells of the E10 rows, cohort not null), weights n, product and OOS-quarter fixed effects, SE clustered by the cell's most frequent OOS month.
-Windows: LAPSE_d = first termination with tran code S or R, 0 .. d days after OOS (sql/11_master_v3.sql's definition), for d = 30, 90, 180, 365.
+its E1 twin (named <fit>_E1cs; E1_cs for E10) on exactly the same rows: the rows complete for the union of both specs' variables, frozen before
+either is fitted, the row indices asserted equal, the common n written (metric n_common_twin). R4 is a weighted least squares on
+cohort_test x OOS-month cells with n >= MIN_N (cells of the E10 rows, cohort not null), weights n, product and OOS-quarter fixed effects,
+SE clustered by OOS month (exact: a cell is in one month).
+Windows: LAPSE_d = first termination with tran code S or R, 0 .. d days after OOS, EXCHANGE_d = S with distribution code 6, CASH_d = lapse with a
+distribution code that is null or not 6 (sql/11_master_v3.sql's EXCHANGE_90 / CASH_90, a code is compared as pulled, no trimming), d = 30, 90, 180, 365.
 Heterogeneity: E10 refit on each level of TERM, CHANNEL3 (EDJ / FI / missing / other), CMP_SHORT_NAME, AGEBAND, AVBAND, OOS_YEAR; a level
-with fewer than HET_MIN (2,000) E10 units is skipped and its n reported. Translation: E1 and E10 predictions with RG and NG2_BAND both
+with fewer than HET_MIN (2,000) units among E10's complete-case estimation rows is skipped; the n reported is that count. Translation: E1 and E10 predictions with RG and NG2_BAND both
 shifted by +25, +35, +50 bp (the rates are in percent points), minus the fitted baseline, 95% intervals from 1,000 draws of the
 coefficient vector from N(b, V) with V clustered by OOS month, seed fixed.
 DISCLOSURE RULE (aggregates only: never the key or a row). A published table is one section; if any of its cells has 0 < n < MIN_N (10), the
 whole table returns n only plus the row (gate, suppressed_small_cell). No minimum or maximum is written anywhere; quantiles are. Sums of account
-value are written for cells with n >= MIN_N in tables that pass the gate. Model outputs as in fit_e: a categorical level with fewer than
+value (windows' AV totals, lapsed AV totals, translation AV totals, expected retained AV, extra crediting cost) are written for cells with
+n >= MIN_N in tables that pass the gate, every one rounded to 3 significant figures by av_sum() at output time, so differencing overlapping
+populations does not recover one unit's value. Model outputs as in fit_e: a categorical level with fewer than
 MIN_N units returns its n only. C9 is the exception to one-gate-per-table: its buckets of one OOS_YEAR partition that year's units and years are
 disjoint, so it is gated per OOS_YEAR (a year with a bucket of 0 < n < MIN_N returns n only, gate row '<year>|gate'; other years publish);
-no all-years total is published in C9. NG2_BAND is clipped into open end buckets '<=-4.00' and '>=0.00' first. A failed model is a status row (see fit_e) and the run goes on.
+no all-years total is published in C9. NG2_BAND is clipped into open end buckets '<=-4.00' and '>=0.00' first; a null NG2_BAND is the bucket 'null' (the buckets
+partition the year's units and are gated with it). A failed model is a status row (see fit_e) and the run goes on.
 """
 from __future__ import annotations
 
@@ -63,17 +69,19 @@ SQL_DATA = f"""SELECT
 
 
 def window_flags(df, d):
-    """(lapse, exchange, cash, eligible) as numpy arrays for window d days: the three are 1 / 0 on eligible units (OOS <= feed date - d), nan else."""
+    """(lapse, exchange, cash, eligible) as numpy arrays for window d days: the three are 1 / 0 on eligible units (OOS <= feed date - d), nan else.
+    Same definitions as sql/11_master_v3.sql's LAPSE_90 / EXCHANGE_90 / CASH_90: R with code 6 is a lapse, neither exchange nor cash."""
     days = pd.to_numeric(df["DAYS_TO_FIRST_TERM_AFTER_OOS"]).to_numpy(float)
-    tc = df[TC].fillna("").astype(str).str.strip().to_numpy()
-    dist = df[DC].fillna("").astype(str).str.strip().to_numpy()
+    tc = df[TC].fillna("").astype(str).to_numpy()
+    dist = df[DC].fillna("").astype(str).to_numpy()  # null -> "": not 6, as sql/11 treats a null code as cash
     room = (pd.to_datetime(df["TRANSACTION_FEED_DATE"]) - pd.to_datetime(df["POLICY_OUT_OF_SURRENDER_DATE"])).dt.days.to_numpy(float)
     ok = room >= d  # nan room: False
     hit = (days >= 0) & (days <= d)
     lap = np.isin(tc, ["S", "R"]) & hit
     exch = (tc == "S") & (dist == "6") & hit
     f = lambda a: np.where(ok, a.astype(float), np.nan)
-    return f(lap), f(exch), f(lap & ~exch), ok
+    cash = lap & (dist != "6")  # sql/11: S or R with a distribution code that is null or not 6
+    return f(lap), f(exch), f(cash), ok
 
 
 def prepare(raw):
@@ -106,6 +114,11 @@ def table(section, cells):
     return rows
 
 
+def av_sum(x):
+    """Every published sum of account value (and the crediting cost): 3 significant figures, as text."""
+    return np.format_float_positional(float(f"{float(x):.3g}"), trim="-")
+
+
 def rates(g, lap, exch, cash, sums=False):
     """Rates of a group frame g (columns lap, exch, cash; AV where known) as a metrics dict."""
     a = g[g[AV].notna()]
@@ -114,7 +127,7 @@ def rates(g, lap, exch, cash, sums=False):
     if tot > 0:
         out["av_weighted_lapse_rate"] = f"{(a[AV] * a[lap]).sum() / tot:.4f}"
     if sums:
-        out["av_total"], out["lapsed_av_total"] = f"{tot:.2f}", f"{float((a[AV] * a[lap]).sum()):.2f}"
+        out["av_total"], out["lapsed_av_total"] = av_sum(tot), av_sum((a[AV] * a[lap]).sum())
     return out
 
 
@@ -128,10 +141,10 @@ def windows_cells(df):
 
 
 def c9_cells(df):
-    """OOS_YEAR x NG2_BAND cells; NG2_BAND is clipped into open end buckets '<=-4.00' (below -4.0) and '>=0.00' (0.0 and above)."""
-    p = df[df["NG2_BAND"].notna()]
+    """OOS_YEAR x NG2_BAND cells; NG2_BAND is clipped into open end buckets '<=-4.00' (below -4.0) and '>=0.00' (0.0 and above); a null is 'null'."""
+    p = df
     v = p["NG2_BAND"].round(4)
-    b = fit_e.bucket(v.clip(-4.0, 0.0)).where(v >= -4.0, "<=-4.00").where(v < 0.0, ">=0.00")
+    b = fit_e.bucket(v.clip(-4.0, 0.0)).where(v >= -4.0, "<=-4.00").where(v < 0.0, ">=0.00").where(v.notna(), "null")
     return [(f"{yr}|{k}", "NG2_BAND", len(g), rates(g, "LAPSE_90", "EXCHANGE_90", "CASH_90"))
             for (yr, k), g in p.groupby([p["OOS_YEAR"], b])]
 
@@ -212,21 +225,19 @@ def fmt(x):
 
 # ---- R4: cohort level ---------------------------------------------------------------------------------------------------------------------
 def r4(df, name="R4"):
-    """(coefficient rows, metric rows): WLS of the lapse rate of cohort_test x OOS-quarter cells with n >= MIN_N on the mean IG_EFF, RG, NG2_BAND."""
+    """(coefficient rows, metric rows): WLS of the lapse rate of cohort_test x OOS-month cells with n >= MIN_N on the mean IG_EFF, RG, NG2_BAND;
+    product and OOS-quarter fixed effects, SE clustered by OOS month."""
     coef, m = [], []
     add = lambda item, col, metric, v: m.append((name, item, col, metric, str(v)))
     pop = df[df["NM2_BAND_LEVEL"].notna() & (df["COHORT"] != "missing")].dropna(
         subset=["LAPSE_90", "IG_EFF", "RG", "NG2_BAND", "PRODUCT", "OOS_QUARTER", "OOS_MONTH"])
-    key = ["COHORT", "OOS_QUARTER"]
+    key = ["COHORT", "OOS_MONTH"]
     cells = pop.groupby(key).agg(n=("LAPSE_90", "size"), Y=("LAPSE_90", "mean"), IG_EFF=("IG_EFF", "mean"), RG=("RG", "mean"),
-                                 NG2_BAND=("NG2_BAND", "mean"), PRODUCT=("PRODUCT", "first")).reset_index()
+                                 NG2_BAND=("NG2_BAND", "mean"), PRODUCT=("PRODUCT", "first"), OOS_QUARTER=("OOS_QUARTER", "first")).reset_index()
     cells = cells[cells["n"] >= MIN_N]
     if len(cells) == 0:
         add("fit", "", "status", "error"), add("fit", "", "error", "no cell with n >= MIN_N")
         return coef, m
-    mode = (pop.groupby(key + ["OOS_MONTH"]).size().reset_index(name="c").sort_values(key + ["c", "OOS_MONTH"], ascending=[True, True, False, True])
-            .drop_duplicates(key)[key + ["OOS_MONTH"]])  # the cell's most frequent month (ties: earliest)
-    cells = cells.merge(mode, on=key)
     kept = pop.merge(cells[key], on=key)
     offers = kept[["COHORT", "POLICY_RENEWAL_CREDITING_RATE"]].dropna().drop_duplicates()
     add("fit", "", "n_cells", len(cells)), add("fit", "", "n_units", int(cells["n"].sum()))
@@ -259,7 +270,7 @@ def r4(df, name="R4"):
 
 # ---- heterogeneity ------------------------------------------------------------------------------------------------------------------------
 def heterogeneity(df, het_min=HET_MIN):
-    pop = df[E10["rows"](df)]
+    pop = df.loc[fit_e.complete_index(df, sub(E10))]  # E10's estimation rows: the threshold and the n are counted on these
     out = []
     for var in HET_VARS:
         for lv in sorted(pop[var].dropna().unique()):
@@ -299,34 +310,58 @@ def translate(st, name, shifts=SHIFTS, ndraw=NDRAW, seed=SEED):
     cells = []
     for j, g in enumerate(grp):
         n = int(M[:, j].sum())
-        cells.append((f"{name}|{g}", "baseline", n, {"av_total": f"{MA[:, j].sum():.2f}", "predicted_lapse": fmt(Wc[:, j] @ p0),
-                                                    "predicted_lapse_av_weighted": fmt(Wa[:, j] @ p0), "retained_av": f"{MA[:, j] @ (1 - p0):.2f}"}))
+        cells.append((f"{name}|{g}", "baseline", n, {"av_total": av_sum(MA[:, j].sum()), "predicted_lapse": fmt(Wc[:, j] @ p0),
+                                                    "predicted_lapse_av_weighted": fmt(Wa[:, j] @ p0), "retained_av": av_sum(MA[:, j] @ (1 - p0))}))
         for s in shifts:
             m = {}
             for tag, W, D, p in (("", Wc, dc, ps), ("_av_weighted", Wa, da, ps)):
                 lo, hi = np.quantile(D[s][j], [0.025, 0.975])
                 m[f"delta_lapse{tag}"], m[f"delta_lapse{tag}_ci_low"], m[f"delta_lapse{tag}_ci_high"] = fmt(W[:, j] @ (p[s] - p0)), fmt(lo), fmt(hi)
             ret = MA[:, j] @ (1 - ps[s])
-            m["retained_av"], m["extra_annual_cost"] = f"{ret:.2f}", f"{s / 100 * ret:.2f}"
+            m["retained_av"], m["extra_annual_cost"] = av_sum(ret), av_sum(s / 100 * ret)
             cells.append((f"{name}|{g}", f"shift_{round(s * 100)}bp", n, m))
     return cells
 
 
 # ---- run ----------------------------------------------------------------------------------------------------------------------------------
+def base_of(name):
+    """The fit a twin belongs to (E1_cs -> E10, X1_E1cs -> X1), else None."""
+    return "E10" if name == "E1_cs" else name[:-5] if name.endswith("_E1cs") else None
+
+
+def freeze_pairs(df, models):
+    """models with spec["common"] set on each fit / twin pair: the rows complete for the union of both specs' variables. Returns (models, {twin: n})."""
+    models, ns = dict(models), {}
+    for t in models:
+        b = base_of(t)
+        if b in models:
+            common = fit_e.complete_index(df, models[b]).intersection(fit_e.complete_index(df, models[t]))
+            models[b], models[t], ns[t] = {**models[b], "common": common}, {**models[t], "common": common}, len(common)
+    return models, ns
+
+
 def run(raw, out_dir=OUT_DIR, models=None, het_min=HET_MIN, ndraw=NDRAW):
     """Everything after the pull. Returns the zip's path."""
     df = prepare(raw)
     coef, met, tabs, store = [], [], [], {}
-    for name, spec in (models or all_models()).items():
+    models, common_n = freeze_pairs(df, models or all_models())
+    for name, spec in models.items():
         c, m, _ = fit_e.fit_one(df, name, spec, store)
+        for t, n in common_n.items():
+            if name in (t, base_of(t)):
+                m.append((name, "fit", "", "n_common_twin", str(n)))
         coef, met = coef + c, met + m
         print(f"{name}: " + ", ".join(f"{r[3]}={r[4]}" for r in m if r[3] in ("status", "n", "dropped")), flush=True)
+    for t in common_n:
+        if t in store and base_of(t) in store:
+            assert store[t]["d"].index.equals(store[base_of(t)]["d"].index), t
     if "D1" in store:
         met += wald(store["D1"])
     c, m = r4(df)
     coef, met = coef + c, met + m
     ok = window_flags(df, 90)[3]
-    met.append(("CHECK", "window_90_vs_pulled", "LAPSE_90", "units_differing", str(int((df["W_LAPSE_90"][ok] != df["LAPSE_90"][ok]).sum()))))
+    for pulled, mine in (("LAPSE_90", "W_LAPSE_90"), ("EXCHANGE_90", "W_EXCH_90"), ("CASH_90", "W_CASH_90")):
+        met.append(("CHECK", "window_90_vs_pulled", pulled, "units_differing", str(int((df[mine][ok] != df[pulled][ok]).sum()))))
     tabs += table("B_WINDOWS", windows_cells(df)) + c9_table(df) + heterogeneity(df, het_min)
     tabs += table("TRANSLATION", [c for k in ("E1", "E10") if k in store for c in translate(store[k], k, ndraw=ndraw)])
     path = os.path.join(out_dir, f"batch3_{time.strftime('%Y%m%d_%H%M')}.zip")

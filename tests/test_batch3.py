@@ -4,7 +4,9 @@ test_batch3.py -- `tools/batch3.py` on simulated data, no database.
 The frame is test_fit_e's simulation plus the batch's extra columns (termination code and day, distribution code, dates over two OOS years,
 rates, channel codes). The pull's SQL runs on a made-up table in DuckDB (names swapped). Checked: window eligibility and flags (and window 90
 equal to the pulled LAPSE_90), the joint gate (one small cell suppresses the whole table), translation sign and that shift 0 gives 0, the D1 Wald
-test, the heterogeneity skip rule, the E1 twins on the same rows, variance-weighted cluster covariance against statsmodels, R4, the zip's four
+test, the heterogeneity skip rule (counted on E10's complete-case rows), a one-month subset recorded as an error, the 3-significant-figure rounding of
+every AV sum, the null NG2_BAND bucket of C9, the exchange / cash definitions of sql/11, frozen common rows of fit / twin pairs, R4 on
+cohort x OOS-month cells, the E1 twins on the same rows, variance-weighted cluster covariance against statsmodels, R4, the zip's four
 files, and that no metric is a minimum or maximum.
 Run: `uv run --no-project --python <venv python> --with duckdb --with statsmodels --with scipy python tests/run_all.py`.
 """
@@ -12,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import io
+from decimal import Decimal
 import os
 import sys
 import tempfile
@@ -116,9 +119,9 @@ def test_window_flags_and_eligibility():
     l30, x30, c30, ok30 = batch3.window_flags(df, 30)
     assert l30.tolist() == [1, 0, 0, 0, 0, 0, 0, 0, 0] and x30.tolist() == [1, 0, 0, 0, 0, 0, 0, 0, 0] and c30.tolist() == [0] * 9
     l90, x90, c90, _ = batch3.window_flags(df, 90)
-    assert l90.tolist() == [1, 1, 1, 0, 0, 0, 0, 1, 0] and x90.tolist() == [1, 0, 0, 0, 0, 0, 0, 0, 0] and c90.tolist() == [0, 1, 1, 0, 0, 0, 0, 1, 0]
-    l180, _, _, ok = batch3.window_flags(df, 180)  # 181 days of room: eligible
-    assert ok.all() and l180.tolist() == [1, 1, 1, 0, 0, 0, 0, 1, 1]
+    assert l90.tolist() == [1, 1, 1, 0, 0, 0, 0, 1, 0] and x90.tolist() == [1, 0, 0, 0, 0, 0, 0, 0, 0] and c90.tolist() == [0, 1, 0, 0, 0, 0, 0, 1, 0]  # R with 6: a lapse, neither exchange nor cash (sql/11)
+    l180, _, c180, ok = batch3.window_flags(df, 180)  # 181 days of room: eligible
+    assert ok.all() and l180.tolist() == [1, 1, 1, 0, 0, 0, 0, 1, 1] and c180.tolist() == [0, 1, 0, 0, 0, 0, 0, 1, 1]
     l365, x365, c365, ok365 = batch3.window_flags(df, 365)  # not eligible: nan, never 0
     assert not ok365.any() and np.isnan(l365).all() and np.isnan(x365).all() and np.isnan(c365).all()
     df["TRANSACTION_FEED_DATE"] = pd.Timestamp("2022-06-30")  # 180 days: 180 eligible; 181 not
@@ -173,7 +176,7 @@ def test_translation_sign_zero_and_cost():
             assert float(m["delta_lapse"]) < 0 and float(m["delta_lapse_av_weighted"]) < 0  # the RG coefficient is negative
             assert float(m["delta_lapse_ci_low"]) <= float(m["delta_lapse"]) <= float(m["delta_lapse_ci_high"]) or float(m["delta_lapse_ci_high"]) < 0
             assert float(m["retained_av"]) > float(base["retained_av"])
-            assert abs(float(m["extra_annual_cost"]) - s / 100 * float(m["retained_av"])) < 1
+            assert abs(float(m["extra_annual_cost"]) / (s / 100 * float(m["retained_av"])) - 1) < 0.02  # both rounded to 3 significant figures
         assert float(by[(f"{k}|ALL", "shift_50bp")][3]["delta_lapse"]) < float(by[(f"{k}|ALL", "shift_25bp")][3]["delta_lapse"])
         assert by[(f"{k}|ALL", "baseline")][2] == len(store[k]["d"]) and float(base["av_total"]) > 0
     again = batch3.translate(store["E1"], "E1", shifts=(0.25,), ndraw=100)  # fixed seed: same draws
@@ -315,3 +318,115 @@ def test_c9_gate_is_per_year():
     assert {r[3] for r in y22} == {"n", "suppressed_small_cell"} and {r[4] for r in y22 if r[3] == "n"} == {"30", "3"}
     assert {r[3] for r in y23} == {"n", "lapse_rate", "exchange_rate", "cash_rate", "av_weighted_lapse_rate"}
     assert {r[1] for r in rows if "|" not in r[1] or r[1].endswith("gate")} == {"2022|gate"}, "one gate row, for 2022; no all-years total"
+
+
+# ---- review fixes -------------------------------------------------------------------------------------------------------------------------
+def test_window_90_check_covers_exchange_and_cash_with_r_and_6():
+    raw = sim_cached().copy()
+    r6 = np.flatnonzero((raw["LAPSE_90"] == 1) & (raw["EXCHANGE_90"] == 0))[:20]
+    raw.loc[r6, batch3.TC], raw.loc[r6, batch3.DC] = "R", "6"
+    raw.loc[r6, "CASH_90"] = 0  # sql/11: R with 6 is a lapse, neither exchange nor cash
+    df = batch3.prepare(raw)
+    for pulled, mine in (("LAPSE_90", "W_LAPSE_90"), ("EXCHANGE_90", "W_EXCH_90"), ("CASH_90", "W_CASH_90")):
+        assert (df[pulled] == df[mine]).all(), pulled
+    assert (df.loc[r6, "W_CASH_90"] == 0).all() and (df.loc[r6, "W_LAPSE_90"] == 1).all()
+    old = raw.assign(CASH_90=np.where(raw.index.isin(r6), 1, raw["CASH_90"]))  # the earlier definition would be flagged by the check
+    assert (batch3.prepare(old)["CASH_90"] != batch3.prepare(old)["W_CASH_90"]).sum() == 20
+    with tempfile.TemporaryDirectory() as tmp:
+        m = read_zip(batch3.run(raw, out_dir=tmp, models={"E1": batch3.all_models()["E1"]}, het_min=10**9, ndraw=20))["metrics.csv"][1:]
+    assert [r[4] for r in m if r[0] == "CHECK"] == ["0", "0", "0"] and {r[2] for r in m if r[0] == "CHECK"} == {"LAPSE_90", "EXCHANGE_90", "CASH_90"}
+
+
+def sig(v):
+    return len(Decimal(v).normalize().as_tuple().digits)
+
+
+def test_av_sums_rounded_to_three_significant_figures():
+    for x, want in ((1234567.89, "1230000"), (999999.0, "1000000"), (12.3456, "12.3"), (0.0, "0"), (98765432.1, "98800000"), (0.004567, "0.00457")):
+        assert batch3.av_sum(x) == want, (x, batch3.av_sum(x))
+    t = run_cached()["tables.csv"][1:]
+    names = ("av_total", "lapsed_av_total", "retained_av", "extra_annual_cost")
+    got = {k: [r[4] for r in t if r[3] == k] for k in names}
+    assert all(got[k] for k in names), {k: len(v) for k, v in got.items()}
+    assert {r[0] for r in t if r[3] in ("av_total", "lapsed_av_total")} == {"B_WINDOWS", "TRANSLATION"}
+    assert all(sig(v) <= 3 for vs in got.values() for v in vs) and any(sig(v) == 3 for vs in got.values() for v in vs)
+    assert not [r for z in run_cached().values() for r in z[1:] if "av_total" in r[3] and sig(r[4]) > 3]
+    # two overlapping populations differing by one unit's value do not differ in the published total
+    g = pd.DataFrame({batch3.AV: [1_000_000.0, 2_000_000.0], "L": [0, 1], "X": [0, 0]})
+    a, b = batch3.rates(g, "L", "X", "X", sums=True), batch3.rates(g.iloc[:1].assign(**{batch3.AV: 1_000_004.0}), "L", "X", "X", sums=True)
+    assert a["av_total"] == "3000000" and b["av_total"] == "1000000" and batch3.av_sum(1_000_004.0) == batch3.av_sum(1_000_000.0)
+
+
+def test_c9_null_bucket_completes_the_year():
+    f = c9_frame([("2022", -1.0, 30), ("2022", np.nan, 12), ("2023", 1.0, 40), ("2023", np.nan, 25)])
+    cells = {c[0]: c[2] for c in batch3.c9_cells(f)}
+    assert cells == {"2022|-1.00": 30, "2022|null": 12, "2023|>=0.00": 40, "2023|null": 25}
+    for y in ("2022", "2023"):
+        assert sum(n for k, n in cells.items() if k.startswith(y)) == (f["OOS_YEAR"] == y).sum(), "buckets partition the year"
+    rows = batch3.c9_table(f)
+    assert {r[3] for r in rows if r[1] == "2022|null"} == {"n", "lapse_rate", "exchange_rate", "cash_rate", "av_weighted_lapse_rate"}
+    thin = batch3.c9_table(c9_frame([("2022", -1.0, 30), ("2022", np.nan, 4), ("2023", -1.0, 30), ("2023", np.nan, 12)]))
+    assert {r[3] for r in thin if r[1].startswith("2022|")} == {"n", "suppressed_small_cell"}, "a thin null group is gated with its year"
+    assert {r[4] for r in thin if r[1] == "2022|null" and r[3] == "n"} == {"4"} and "lapse_rate" in {r[3] for r in thin if r[1].startswith("2023|")}
+
+
+def test_one_month_subset_is_an_error_row_and_the_zip_is_written():
+    raw = sim_cached().copy()
+    one = (raw["CMP_SHORT_NAME"] == "C1").to_numpy()  # a heterogeneity level with all units in one OOS month
+    raw.loc[one, "OOS_MONTH"], raw.loc[one, "OOS_QUARTER"] = "202203", "2022Q1"
+    raw.loc[one, "POLICY_OUT_OF_SURRENDER_DATE"] = pd.Timestamp("2022-03-15")
+    with tempfile.TemporaryDirectory() as tmp:
+        z = read_zip(batch3.run(raw, out_dir=tmp, ndraw=20))
+    assert sorted(z) == ["coefficients.csv", "manifest.csv", "metrics.csv", "tables.csv"]
+    het = [r for r in z["tables.csv"][1:] if r[0] == "HET_CMP_SHORT_NAME"]
+    assert val(het, "HET_CMP_SHORT_NAME", "CMP_SHORT_NAME=C1", "", "status") == "error"
+    assert val(het, "HET_CMP_SHORT_NAME", "CMP_SHORT_NAME=C2", "", "status") == "ok", "the run goes on"
+
+
+def test_twin_pairs_share_frozen_complete_case_rows():
+    raw = sim_cached().copy()
+    miss = np.flatnonzero(raw["NM2_BAND_LEVEL"].notna().to_numpy())[:40]
+    raw.loc[miss, "RG"] = np.nan  # D2 does not use RG, its twin does
+    df = batch3.prepare(raw)
+    ms = {k: v for k, v in batch3.all_models().items() if k in ("D2", "D2_E1cs", "E10", "E1_cs")}
+    d2 = fit_e.complete_index(df, ms["D2"])
+    assert len(d2.intersection(fit_e.complete_index(df, ms["D2_E1cs"]))) == len(d2) - 40, "without freezing, D2 would keep the 40 rows"
+    frozen, ns = batch3.freeze_pairs(df, ms)
+    assert ns["D2_E1cs"] == len(d2) - 40 and ns["E1_cs"] > 0
+    assert frozen["D2"]["common"].equals(frozen["D2_E1cs"]["common"])
+    store = {}
+    for k in ("D2", "D2_E1cs"):
+        fit_e.fit_one(df, k, frozen[k], store)
+    assert store["D2"]["d"].index.equals(store["D2_E1cs"]["d"].index) and len(store["D2"]["d"]) == ns["D2_E1cs"]
+    with tempfile.TemporaryDirectory() as tmp:
+        m = read_zip(batch3.run(raw, out_dir=tmp, models=ms, het_min=10**9, ndraw=20))["metrics.csv"][1:]
+    n = ns["D2_E1cs"]
+    for k in ("D2", "D2_E1cs"):
+        assert val(m, k, "fit", "", "n") == val(m, k, "fit", "", "n_common_twin") == str(n), k
+        assert val(m, k, "fit", "", "status") == "ok"
+    assert val(m, "E10", "fit", "", "n_common_twin") == val(m, "E1_cs", "fit", "", "n_common_twin") == val(m, "E10", "fit", "", "n")
+
+
+def test_r4_cells_are_cohort_by_oos_month():
+    df = batch3.prepare(sim_cached())
+    coef, met = batch3.r4(df)
+    pop = df[df["NM2_BAND_LEVEL"].notna() & (df["COHORT"] != "missing")].dropna(subset=["LAPSE_90", "IG_EFF", "RG", "NG2_BAND", "PRODUCT", "OOS_QUARTER", "OOS_MONTH"])
+    g = pop.groupby(["COHORT", "OOS_MONTH"]).size()
+    g = g[g >= batch3.MIN_N]
+    assert val(met, "R4", "fit", "", "n_cells") == str(len(g)) and val(met, "R4", "fit", "", "n_units") == str(int(g.sum()))
+    assert val(met, "R4", "fit", "", "clusters_oos_month") == str(g.index.get_level_values("OOS_MONTH").nunique())
+    q = pop.groupby(["COHORT", "OOS_QUARTER"]).size()
+    assert len(g) > (q >= batch3.MIN_N).sum() and val(met, "R4", "fit", "", "status") == "ok"
+
+
+def test_heterogeneity_counts_complete_case_rows():
+    df, _ = fits()
+    df = df.copy()
+    t3 = np.flatnonzero(((df["TERM"] == "3") & df["NM2_BAND_LEVEL"].notna() & df["NG2_BAND"].notna()).to_numpy())
+    df.loc[df.index[t3[50:]], "NG2_BAND"] = np.nan  # TERM 3 keeps 50 estimation rows, still thousands before the drop
+    pre = int(((df["TERM"] == "3") & df["NM2_BAND_LEVEL"].notna()).sum())
+    assert pre > 1000
+    het = batch3.heterogeneity(df, het_min=1000)
+    assert val(het, "HET_TERM", "TERM=3", "", "n") == str(len(fit_e.complete_index(df[df["TERM"] == "3"], batch3.sub(batch3.E10)))) == "50"
+    assert val(het, "HET_TERM", "TERM=3", "", "status") == "skipped_lt_1000"
+    assert val(het, "HET_TERM", "TERM=5", "", "status") == "ok"

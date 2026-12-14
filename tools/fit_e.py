@@ -227,15 +227,24 @@ def clean(e):
     return " ".join(str(e).split())[:300]
 
 
+def complete_index(df, spec):
+    """Index of the rows fit_one estimates spec on: spec["rows"] applied, then rows with no null in the outcome, cluster columns or model variables."""
+    d = df if spec["rows"] is None else df[spec["rows"](df)]
+    need = [spec["y"], "OOS_MONTH", "COHORT"] + spec["lin"] + spec["cat"] + spec["bucket"] + [v for p in spec["inter"] for v in p]
+    return d.dropna(subset=need).index
+
+
 def fit_one(df, name, spec, store=None):
     """(coefficient rows, metric rows, calibration rows) of one model; a failed fit is a status row, never an exception.
-    spec["weighted"] = True: variance weights AV / mean(AV). store (a dict), if given, gets store[name] = the fit's arrays (in memory only)."""
+    spec["weighted"] = True: variance weights AV / mean(AV). spec["common"] (an index): only those rows are used. store (a dict), if given, gets store[name] = the fit's arrays (in memory only)."""
     m, coef, calib = [], [], []
     add = lambda item, col, metric, value: m.append((name, item, col, metric, str(value)))
     d = df if spec["rows"] is None else df[spec["rows"](df)]
     excluded = len(df) - len(d)
-    need = [spec["y"], "OOS_MONTH", "COHORT"] + spec["lin"] + spec["cat"] + spec["bucket"] + [v for p in spec["inter"] for v in p]
-    d = d.dropna(subset=need).copy()
+    d = df.loc[complete_index(df, spec)]
+    if spec.get("common") is not None:
+        d = d[d.index.isin(spec["common"])]
+    d = d.copy()
     add("fit", "", "n", len(d)), add("fit", "", "dropped", len(df) - excluded - len(d)), add("fit", "", "excluded", excluded)
     y = d[spec["y"]].to_numpy(float)
     av = d["OUT_OF_SURRENDER_ACCOUNT_VALUE"]
@@ -255,6 +264,8 @@ def fit_one(df, name, spec, store=None):
             return coef, m, calib
         X, names = X[:, keep], [names[i] for i in keep]
         groups, groups_coh = pd.factorize(d["OOS_MONTH"])[0], pd.factorize(d["COHORT"])[0]
+        if groups.max() < 1:  # statsmodels divides by G - 1
+            raise ValueError("fewer than 2 clusters")
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             res = sm.GLM(y, X, family=sm.families.Binomial(), var_weights=wt).fit(maxiter=100, cov_type="cluster", cov_kwds={"groups": groups})  # IRLS: same estimates as Logit, converges where Newton stalled

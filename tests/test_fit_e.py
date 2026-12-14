@@ -334,3 +334,11 @@ def test_null_rows_are_dropped_per_model():
     _, met, _ = fit_e.fit_all(fit_e.prepare(raw), {"E1": fit_e.E1, "E2": fit_e.MODELS["E2"]})
     assert val(met, "E1", "fit", "", "dropped") == "60" and val(met, "E1", "fit", "", "n") == "2940"  # rows 0-59 have a null in E1
     assert val(met, "E2", "fit", "", "dropped") == "20"  # E2 has no LOG_AV: only the PRODUCT nulls
+
+
+def test_one_oos_month_is_an_error_row_not_a_crash():
+    raw, _ = sim(3000, seed=3)
+    raw["OOS_MONTH"] = "202201"
+    coef, met, _ = fit_e.fit_all(fit_e.prepare(raw), {"E1": fit_e.E1, "E2": fit_e.MODELS["E2"]})
+    assert val(met, "E1", "fit", "", "status") == "error" and val(met, "E1", "fit", "", "error") == "fewer than 2 clusters"
+    assert val(met, "E2", "fit", "", "status") == "error" and not coef
