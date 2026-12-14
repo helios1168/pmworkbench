@@ -279,12 +279,11 @@ def test_zip_layout_tables_and_no_min_max():
     assert {r[0] for r in t if not r[0].startswith("HET_")} == {"B_WINDOWS", "C9", "TRANSLATION"}
     w = [r for r in t if r[0] == "B_WINDOWS"]
     assert {r[2] for r in w} == {f"window_{d}" for d in batch3.WINDOWS} and {r[1] for r in w} == {"2022", "2023"}
-    assert not [r for r in t if r[1] == "gate" and r[0] != "C9"], "only C9 has thin tail buckets in the simulation"
-    assert {r[3] for r in t if r[0] == "C9"} == {"n", "suppressed_small_cell"}, "thin tail buckets: C9 returns n only"
-    df = batch3.prepare(sim_cached())
-    c9 = batch3.table("C9", batch3.c9_cells(df[df["NG2_BAND"].between(1, 6)]))  # without the tails the table passes
-    assert {r[3] for r in c9} == {"n", "lapse_rate", "exchange_rate", "cash_rate", "av_weighted_lapse_rate"}
-    assert all(r[1].split("|")[0] in ("2022", "2023") and r[2] == "NG2_BAND" for r in c9)
+    assert not [r for r in t if r[1] == "gate" and r[0] != "C9"], "only C9 has thin buckets in the simulation"
+    c9 = [r for r in t if r[0] == "C9"]
+    assert {r[3] for r in c9} == {"n", "suppressed_small_cell"}, "thin -0.50 bucket in both simulated years: n only"
+    assert {r[1] for r in c9 if r[3] == "suppressed_small_cell"} == {"2022|gate", "2023|gate"}
+    assert all(r[1].split("|")[0] in ("2022", "2023") and r[2] in ("NG2_BAND", "") for r in c9)
     assert {r[1].split("|")[0] for r in t if r[0] == "TRANSLATION"} == {"E1", "E10"}
     assert {r[2] for r in t if r[0] == "TRANSLATION"} == {"baseline", "shift_25bp", "shift_35bp", "shift_50bp"}
     mf = {(r[1], r[3]): r[4] for r in z["manifest.csv"][1:]}
@@ -295,9 +294,24 @@ def test_zip_layout_tables_and_no_min_max():
     assert not {r[4] for rows in z.values() for r in rows[1:]} & row_level
 
 
-def test_c9_gate_with_a_thin_bucket():
-    df = batch3.prepare(sim_cached())
-    thin = df.copy()
-    thin.loc[thin.index[:3], "NG2_BAND"] = 40.0  # a bucket of 3 units
-    rows = batch3.table("C9", batch3.c9_cells(thin))
-    assert {r[3] for r in rows} == {"n", "suppressed_small_cell"} and any(r[4] == "3" for r in rows if r[3] == "n")
+def c9_frame(spec):
+    """spec = [(year, NG2_BAND value, count)] -> frame with the columns c9_cells reads (lapse alternates 0/1)."""
+    v = [(y, x) for y, x, k in spec for _ in range(k)]
+    n = len(v)
+    return pd.DataFrame({"OOS_YEAR": [y for y, _ in v], "NG2_BAND": [x for _, x in v], "LAPSE_90": [i % 2 for i in range(n)],
+                         "EXCHANGE_90": 0, "CASH_90": 0, batch3.AV: 1.0})
+
+
+def test_c9_end_buckets():
+    cells = {c[0]: c[2] for c in batch3.c9_cells(c9_frame([
+        ("2022", -9.0, 11), ("2022", -4.01, 12), ("2022", -4.0, 13), ("2022", -3.51, 14), ("2022", -0.01, 15), ("2022", 0.0, 16), ("2022", 7.3, 17)]))}
+    assert cells == {"2022|<=-4.00": 23, "2022|-4.00": 27, "2022|-0.50": 15, "2022|>=0.00": 33}
+
+
+def test_c9_gate_is_per_year():
+    rows = batch3.c9_table(c9_frame([("2022", -1.0, 30), ("2022", 1.0, 3), ("2023", -1.0, 30), ("2023", 1.0, 20)]))
+    y22 = [r for r in rows if r[1].startswith("2022|")]
+    y23 = [r for r in rows if r[1].startswith("2023|")]
+    assert {r[3] for r in y22} == {"n", "suppressed_small_cell"} and {r[4] for r in y22 if r[3] == "n"} == {"30", "3"}
+    assert {r[3] for r in y23} == {"n", "lapse_rate", "exchange_rate", "cash_rate", "av_weighted_lapse_rate"}
+    assert {r[1] for r in rows if "|" not in r[1] or r[1].endswith("gate")} == {"2022|gate"}, "one gate row, for 2022; no all-years total"

@@ -26,7 +26,9 @@ coefficient vector from N(b, V) with V clustered by OOS month, seed fixed.
 DISCLOSURE RULE (aggregates only: never the key or a row). A published table is one section; if any of its cells has 0 < n < MIN_N (10), the
 whole table returns n only plus the row (gate, suppressed_small_cell). No minimum or maximum is written anywhere; quantiles are. Sums of account
 value are written for cells with n >= MIN_N in tables that pass the gate. Model outputs as in fit_e: a categorical level with fewer than
-MIN_N units returns its n only. A failed model is a status row (see fit_e) and the run goes on.
+MIN_N units returns its n only. C9 is the exception to one-gate-per-table: its buckets of one OOS_YEAR partition that year's units and years are
+disjoint, so it is gated per OOS_YEAR (a year with a bucket of 0 < n < MIN_N returns n only, gate row '<year>|gate'; other years publish);
+no all-years total is published in C9. NG2_BAND is clipped into open end buckets '<=-4.00' and '>=0.00' first. A failed model is a status row (see fit_e) and the run goes on.
 """
 from __future__ import annotations
 
@@ -126,9 +128,21 @@ def windows_cells(df):
 
 
 def c9_cells(df):
+    """OOS_YEAR x NG2_BAND cells; NG2_BAND is clipped into open end buckets '<=-4.00' (below -4.0) and '>=0.00' (0.0 and above)."""
     p = df[df["NG2_BAND"].notna()]
-    return [(f"{yr}|{b}", "NG2_BAND", len(g), rates(g, "LAPSE_90", "EXCHANGE_90", "CASH_90"))
-            for (yr, b), g in p.groupby([p["OOS_YEAR"], fit_e.bucket(p["NG2_BAND"])])]
+    v = p["NG2_BAND"].round(4)
+    b = fit_e.bucket(v.clip(-4.0, 0.0)).where(v >= -4.0, "<=-4.00").where(v < 0.0, ">=0.00")
+    return [(f"{yr}|{k}", "NG2_BAND", len(g), rates(g, "LAPSE_90", "EXCHANGE_90", "CASH_90"))
+            for (yr, k), g in p.groupby([p["OOS_YEAR"], b])]
+
+
+def c9_table(df):
+    """C9 rows, gated per OOS_YEAR (its buckets partition that year's units); a gated year's gate row is '<year>|gate'."""
+    cells, rows = c9_cells(df), []
+    for yr in sorted({c[0].split("|")[0] for c in cells}):
+        r = table("C9", [c for c in cells if c[0].split("|")[0] == yr])
+        rows += [(a, f"{yr}|gate" if b == "gate" else b, c, d, e) for a, b, c, d, e in r]
+    return rows
 
 
 # ---- models -------------------------------------------------------------------------------------------------------------------------------
@@ -313,7 +327,7 @@ def run(raw, out_dir=OUT_DIR, models=None, het_min=HET_MIN, ndraw=NDRAW):
     coef, met = coef + c, met + m
     ok = window_flags(df, 90)[3]
     met.append(("CHECK", "window_90_vs_pulled", "LAPSE_90", "units_differing", str(int((df["W_LAPSE_90"][ok] != df["LAPSE_90"][ok]).sum()))))
-    tabs += table("B_WINDOWS", windows_cells(df)) + table("C9", c9_cells(df)) + heterogeneity(df, het_min)
+    tabs += table("B_WINDOWS", windows_cells(df)) + c9_table(df) + heterogeneity(df, het_min)
     tabs += table("TRANSLATION", [c for k in ("E1", "E10") if k in store for c in translate(store[k], k, ndraw=ndraw)])
     path = os.path.join(out_dir, f"batch3_{time.strftime('%Y%m%d_%H%M')}.zip")
     fit_e.write_zip(path, {"coefficients.csv": coef, "metrics.csv": met, "tables.csv": tabs, "manifest.csv": fit_e.manifest_rows(len(raw))})
