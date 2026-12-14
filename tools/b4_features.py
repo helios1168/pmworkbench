@@ -42,7 +42,7 @@ support.csv    SECTION DIST: ITEM '<feature>|all' or '|<OOS_YEAR>', COLUMN_NAME 
                means, periods with n >= MIN_N: benchmark / rate movement across periods); COLUMN_NAME 'R|TR', 'R|NB', 'TR|NB': corr_within.
                SECTION CELL_QUARTER: ITEM 'TERM=<t>|OOS_QUARTER=<q>|PRODUCT=<p>' (split on the first two '|'), COLUMN_NAME '': n, n_cohort_labels,
                n_cohort_rate_pairs, weak_support (1 if fewer than 2 cohort labels or fewer than 2 distinct R), and per variable R TR NB N I TI:
-               distinct, sd.
+               n (finite values of that variable in the cell, <= the cell n; metrics only when n >= MIN_N), distinct, sd.
                SECTION CHECK: units, units_all_six_rates, term_3_units, identity_<id> (units_differing / units_compared against the algebra of
                the six rates), input_missing (status), outcome nulls.
 """
@@ -397,11 +397,11 @@ def support_rows(df, V, st):
     for p, c in (("QUARTER", "OOS_QUARTER"), ("MONTH", "OOS_MONTH")):
         cid = df.groupby(["PRODUCT", "TERM", c], sort=False, dropna=False).ngroup().to_numpy()
         C = int(cid.max()) + 1
-        d = dict(cid=cid, C=C, cn=np.bincount(cid, minlength=C), first=np.unique(cid, return_index=True)[1], pc=pd.factorize(S(c))[0], dx={}, dist={}, sd={})
+        d = dict(cid=cid, C=C, cn=np.bincount(cid, minlength=C), first=np.unique(cid, return_index=True)[1], pc=pd.factorize(S(c))[0], dx={}, dist={}, sd={}, cnt={})
         for k in SUP_VARS:
             valid, x0, cnt, s = _moments(cid, X[k], C)
             dx = np.where(valid, X[k] - _div(s, cnt)[cid], np.nan)
-            d["dx"][k], d["dist"][k] = dx, _distinct(cid, X[k], C)
+            d["dx"][k], d["dist"][k], d["cnt"][k] = dx, _distinct(cid, X[k], C), cnt  # cnt: finite values per cell
             d["sd"][k] = np.sqrt(_div(np.bincount(cid, weights=np.where(valid, dx, 0.0) ** 2, minlength=C), cnt - 1))
         d["P"] = int(d["pc"].max()) + 1
         PER[p] = d
@@ -459,8 +459,8 @@ def support_rows(df, V, st):
         item = f"TERM={term[j]}|OOS_QUARTER={qtr[j]}|PRODUCT={prod[j]}"
         _emit(rows, "CELL_QUARTER", item, "", int(d["cn"][j]), {"n_cohort_labels": ccell[j], "n_cohort_rate_pairs": ccr[j],
                                                                  "weak_support": int(ccell[j] < 2 or d["dist"]["R"][j] < 2)})
-        for k in CELL_VARS if d["cn"][j] >= MIN_N else ():
-            _emit(rows, "CELL_QUARTER", item, k, int(d["cn"][j]), {"distinct": d["dist"][k][j], "sd": d["sd"][k][j]})
+        for k in CELL_VARS if d["cn"][j] >= MIN_N else ():  # per variable: n and the gate are its finite contributors
+            _emit(rows, "CELL_QUARTER", item, k, int(d["cnt"][k][j]), {"distinct": d["dist"][k][j], "sd": d["sd"][k][j]})
     return rows
 
 

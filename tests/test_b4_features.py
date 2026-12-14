@@ -261,6 +261,22 @@ def test_support_cells_cohorts_term3():
     assert s3[k[:3] + ("status",)] == "suppressed_small_cell" and not any(x[:2] == k[:2] and x[2] == "R" for x in s3)
 
 
+def test_cell_quarter_per_variable_n_and_gate():
+    d = mini()  # 8 cells of 10 units; cell A = units 0, 8, ...; cell B = units 1, 9, ...
+    a, b = d.index[d.index % 8 == 0], d.index[d.index % 8 == 1]
+    d.loc[a.append(b), "NM2_BAND_RATE"] = np.nan
+    d.loc[a[:2], "NM2_BAND_RATE"] = [2.7, 2.9]  # cell A: 2 of 10 valid NB; cell B: none
+    s = idx(bf.build(d)["support.csv"])
+    cell = lambda u: f"TERM={d.at[u[0], 'TERM']}|OOS_QUARTER={d.at[u[0], 'OOS_QUARTER']}|PRODUCT={d.at[u[0], 'PRODUCT']}"
+    for u, nb_n in ((a, "2"), (b, "0")):
+        it = cell(u)
+        assert s[("CELL_QUARTER", it, "", "n")] == "10" and ("CELL_QUARTER", it, "", "n_cohort_labels") in s  # whole-cell n and stats kept
+        assert s[("CELL_QUARTER", it, "NB", "n")] == nb_n  # per-variable n = finite contributors
+        assert not any(k[:3] == ("CELL_QUARTER", it, "NB") and k[3] in ("distinct", "sd") for k in s)  # suppressed, not a 10-unit sd
+        assert s[("CELL_QUARTER", it, "NB", "status")] == ("suppressed_small_cell" if nb_n == "2" else "no_values")
+        assert s[("CELL_QUARTER", it, "R", "n")] == "10" and ("CELL_QUARTER", it, "R", "sd") in s and ("CELL_QUARTER", it, "R", "distinct") in s  # R still reported
+
+
 def test_support_on_fixture():
     df, out = built()
     s = idx(out["support.csv"])
