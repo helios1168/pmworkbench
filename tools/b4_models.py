@@ -537,7 +537,7 @@ def build(df, het_min=HET_MIN, log=None):
             trows, absorbed = terms_rows(name, spec, fd) if len(fd) else ([], [])
         except (ValueError, np.linalg.LinAlgError) as e:
             trows, absorbed = [], []
-            add("fit", "terms_error", fit_e.clean(e))
+            add("fit", "terms_error", type(e).__name__)  # class only: a message can carry a raw input
         sr, eq = spec_rows(name, spec, flt, fd, absorbed, base_idx, refs)
         out["models.csv"] += sr
         out["terms.csv"] += trows
@@ -545,6 +545,7 @@ def build(df, het_min=HET_MIN, log=None):
             out["models.csv"] += [(name, "fit", "", "status", why), (name, "fit", "", "n", str(len(fd)))]
             continue
         store.clear()
+        post_errors = []
         c, m, _ = fit_e.fit_one(d, name, spec, store)
         out["coefficients.csv"] += c
         out["models.csv"] += m
@@ -562,7 +563,9 @@ def build(df, het_min=HET_MIN, log=None):
                 try:
                     out[key] += fn()
                 except Exception as e:  # recorded, never silent; the run goes on
-                    out["models.csv"].append((name, "fit", "", "postfit_error", f"{key}: {fit_e.clean(e) or type(e).__name__}"))
+                    post_errors.append(f"{key}: {type(e).__name__}")  # class only: a message can carry a raw input
+            if post_errors:  # one row per model (the reader rejects a repeated key)
+                out["models.csv"].append((name, "fit", "", "postfit_error", "; ".join(post_errors)))
         else:
             out["effects.csv"].append(("SLOPE", name, "R_alone|ALL", "status", f"unsupported_fit_{status}"))
             out["scenarios.csv"] += [("SCENARIOS", name, "", "status", f"unsupported_fit_{status}")] if spec["scenario"] else []

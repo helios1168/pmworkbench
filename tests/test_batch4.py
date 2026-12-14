@@ -277,6 +277,89 @@ def test_an_existing_zip_is_never_overwritten_and_no_partial_is_left():
         assert open(p, "rb").read() == before and os.listdir(tmp) == ["batch4_x.zip"]
 
 
+SENTINEL = "SYNTHETIC_EXAMPLE_BAD_RATE"
+
+
+def zip_text(path):
+    """Every byte of the returned archive as text: all members, manifest included."""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        return "\n".join(z.read(n).decode("utf-8") for n in z.namelist())
+
+
+def no_repeated_keys(z, *files):
+    for f in files:
+        keys = [tuple(r[:4]) for r in z[f][1:]]
+        assert len(keys) == len(set(keys)), (f, [k for k in keys if keys.count(k) > 1][:3])
+
+
+class patched:
+    """Replace module attributes for the length of a with-block."""
+
+    def __init__(self, *items):
+        self.items = items
+
+    def __enter__(self):
+        self.old = [(m, k, getattr(m, k)) for m, k, _ in self.items]
+        for m, k, v in self.items:
+            setattr(m, k, v)
+
+    def __exit__(self, *a):
+        for m, k, v in self.old:
+            setattr(m, k, v)
+
+
+def boom(*a, **k):
+    raise ValueError(f"could not convert string to float: '{SENTINEL}'")
+
+
+def test_no_exception_text_or_raw_input_reaches_the_archive():
+    """A raw string in the pull, and exceptions raised inside every stage, leave only classes, statuses and counts in any member of the zip."""
+    base = synth_raw().iloc[:3000].reset_index(drop=True)
+    # 1. the raw value that makes the conversion fail (object column, one bad string)
+    raw = base.copy()
+    raw[batch4.TSY] = (raw["POLICY_INITIAL_CREDITING_RATE"] - raw["IG_EFF"]).astype(object)
+    raw.loc[0, batch4.TSY] = SENTINEL
+    with tempfile.TemporaryDirectory() as tmp:
+        path, status, z, log = run_to(raw, tmp)
+        assert status == "fatal" and set(z) == {"manifest.csv"} and SENTINEL not in zip_text(path) and not [x for x in log if SENTINEL in x]
+        assert [r for r in checks(z, batch4.FATAL) if r[2] == "prepare|all" and r[3] == "detail"][0][4] == "ValueError"  # the class stays
+    # 2. an unexpected exception in either module
+    for mod, name in ((bf, "build"), (b4, "build")):
+        with tempfile.TemporaryDirectory() as tmp, patched((mod, name, boom)):
+            path, status, z, log = run_to(base.copy(), tmp)
+            assert status == "fatal" and SENTINEL not in zip_text(path) and not [x for x in log if SENTINEL in x]
+            want = "b4_features" if mod is bf else "b4_models"
+            assert [r for r in checks(z, batch4.FATAL) if r[2] == f"build_error|{want}" and r[3] == "detail"][0][4] == "ValueError"
+    # 3. a failed fit whose exception text carries the raw string (E10 errors: the zip is INCOMPLETE and says so)
+    real_fit = fit_e.fit_one
+
+    def failing_fit(d, name, spec, store=None):
+        if name != "E10":
+            return real_fit(d, name, spec, store)
+        return [], [("E10", "fit", "", "status", "error"), ("E10", "fit", "", "error", SENTINEL), ("E10", "fit", "", "cohort_se_error", SENTINEL)], []
+    with tempfile.TemporaryDirectory() as tmp, patched((fit_e, "fit_one", failing_fit)):
+        path, status, z, log = run_to(synth_raw(), tmp)
+        assert status == "incomplete" and path.endswith("_INCOMPLETE.zip") and SENTINEL not in zip_text(path) and not [x for x in log if SENTINEL in x]
+        assert tb3.val(z["models.csv"], "E10", "fit", "", "status") == "error" and tb3.val(z["models.csv"], "E10", "fit", "", "error") == "redacted"
+        assert tb3.val(z["models.csv"], "E10", "fit", "", "cohort_se_error") == "redacted"
+        assert any(r[2] == "fit_status|E10" and r[4] == "fail" for r in checks(z, batch4.CORE))
+    # 4. post-fit steps that raise: one row per model (two failing steps on the same model), class and file only, never "ok"
+    with tempfile.TemporaryDirectory() as tmp, patched((b4, "scenarios", boom), (b4, "curves", boom)):
+        path, status, z, log = run_to(synth_raw(), tmp)
+        assert status == "incomplete" and SENTINEL not in zip_text(path) and not [x for x in log if SENTINEL in x]
+        post = [r for r in z["models.csv"] if r[3] == "postfit_error"]
+        assert post and all(r[4] and set(r[4].replace("; ", ";").split(";")) <= {"scenarios.csv: ValueError", "curves.csv: ValueError"} for r in post), post
+        assert any(r[0] == "E10" and r[4].startswith("scenarios.csv: ValueError") for r in post)
+        no_repeated_keys(z, "models.csv", "manifest.csv")
+        assert any(r[2] == "postfit_error|E10" and r[4] == "fail" for r in checks(z, batch4.CORE))
+    # 5. a terms table that raises
+    with tempfile.TemporaryDirectory() as tmp, patched((b4, "terms_rows", boom)):
+        path, status, z, log = run_to(synth_raw(), tmp)
+        assert status == "incomplete" and SENTINEL not in zip_text(path) and tb3.val(z["models.csv"], "E10", "fit", "", "terms_error") == "ValueError"
+        no_repeated_keys(z, "models.csv", "manifest.csv")
+
+
 def export(out_dir):
     """The deterministic synthetic fixture through the production runner (no database): one zip, MANIFEST,run,,synthetic,1."""
     out_dir = os.path.abspath(out_dir)

@@ -100,7 +100,7 @@ def prepare(raw, ck):
         df = batch3.prepare(raw)
         df[TSY] = pd.to_numeric(raw[TSY])
     except (ValueError, TypeError, KeyError) as e:
-        ck.note(FATAL, "prepare", "all", f"{type(e).__name__}: {fit_e.clean(e)}")
+        ck.note(FATAL, "prepare", "all", type(e).__name__)  # class only: a message can carry a raw input
         return None
     ck.ok(FATAL, "prepare", "all")
     ck.test(FATAL, "tsy_values", TSY, df[TSY].notna().sum() == 0, "no non-null value")
@@ -145,6 +145,14 @@ def feature_checks(df, feats, ck):
 
 
 # ---- the models ---------------------------------------------------------------------------------------------------------------------------
+FREE_TEXT = ("error", "cohort_se_error")  # fit_e's exception messages (fit_e.clean keeps raw strings); the status row already carries the safe code
+
+
+def scrub_models(rows):
+    """models.csv with fit_e's free-form exception text replaced by "redacted": nothing from an exception message leaves the machine."""
+    return [(a, b, c, d, "redacted") if b == "fit" and d in FREE_TEXT else (a, b, c, d, e) for a, b, c, d, e in rows]
+
+
 def model_checks(t, ck):
     m = t["models.csv"]
     spec, status, notes = {}, {}, {}
@@ -241,14 +249,15 @@ def run(raw, t10, out_dir=OUT_DIR, synthetic=False, het_min=batch3.HET_MIN, log=
             feature_checks(df, feats, ck)
             tables.update(feats)
         except Exception as e:  # a crash is a finding, never silence
-            ck.note(FATAL, "build_error", "b4_features", f"{type(e).__name__}: {fit_e.clean(e)}")
+            ck.note(FATAL, "build_error", "b4_features", type(e).__name__)
     if df is not None and not ck.n[FATAL]:
         try:
             log("models ...")
             tables.update(b4.build(df, het_min=het_min, log=log))
+            tables["models.csv"] = scrub_models(tables["models.csv"])
             model_checks(tables, ck)
         except Exception as e:
-            ck.note(FATAL, "build_error", "b4_models", f"{type(e).__name__}: {fit_e.clean(e)}")
+            ck.note(FATAL, "build_error", "b4_models", type(e).__name__)
     if not ck.n[FATAL]:
         tables["support.csv"] = tables["support.csv"] + fit_e.term10_rows(*t10)
         contract_check(tables, ck)
