@@ -5,6 +5,10 @@
 -- The key column is never selected: only counts, ratios and quantiles come back. DISCLOSURE RULE: a group with fewer than MIN_N (10, set once below)
 -- units (or values) returns its count n only. No sum or total of an amount or of a count of outcomes is returned: rates are ratios (decimals, 4 places),
 -- and the account-value-weighted rate is a ratio of two sums that are not returned. The rule holds inside this result.
+-- COMPLEMENTARY DISCLOSURE: a total and its parts, or two breakdowns of the same units, must not let a suppressed group be recovered by subtraction.
+-- So a breakdown whose groups include one under MIN_N returns n only for every group of that breakdown, and a total of the same units (I6 'all') is
+-- gated by the smallest group of every breakdown under it: I2 (overlaps I1) and each I6 breakdown and the I6 total. I1 and I5 are partitions with no
+-- total in this result and keep the per-group rule; I0 returns counts and shares of counts only.
 -- Units: percent points. NG2 = POLICY_RENEWAL_CREDITING_RATE - NM2_RATE, NG2_BAND = POLICY_RENEWAL_CREDITING_RATE - NM2_BAND_RATE, as sql/17_master_v5.sql
 -- defines them; a value is null when a term is null. Bucket label = the lower bound of a 0.25 bucket ('0.25' = from 0.25 up to but not including 0.50),
 -- the value rounded to 4 places first. A two-way ITEM is '<first>|<second>'. The label of an empty value is 'null'.
@@ -16,12 +20,13 @@
 --                                  (share = n over the population in I0A, over the OOS year in I0B, over the term in I0C)
 --   I0D_ISSUE_N                    '<level>|<bucket>' of NM2_ISSUE_N, levels 1 and 2 (buckets 1, 2-4, 5-9, 10-49, 50+; share over the level's units)
 --   I0E_BAND_LEVEL                 units by NM2_BAND_LEVEL
---   I1_NG2, I2_NG2_BY_OOS_YEAR     NG2 one-way (0.25 buckets) and by OOS year, with the metrics above
+--   I1_NG2, I2_NG2_BY_OOS_YEAR     NG2 one-way (0.25 buckets) and by OOS year, with the metrics above (I2 only when every group of I2 has MIN_N or more)
 --   I5_PCTL                        n, min, p10, p25, p50, p75, p90, max (continuous quantiles, 4 places; n counts the units with a value) by OOS year of
 --                                  NM2_MINUS_TSY_1Y (NM2_RATE - TSY_1Y_AT_OOS), NM2_BAND_MINUS_TSY_1Y, NM2_MINUS_V4 (NM2_RATE - NEW_MONEY_RATE_AT_OOS)
 --                                  and NM2_BAND_MINUS_V4 (NM2_BAND_RATE - NEW_MONEY_RATE_AT_OOS); ITEM = '<measure>|oos_year|<year>'
---   I6_EQUAL_TO_V4                 units with both NM2_RATE and NEW_MONEY_RATE_AT_OOS: n, and for a group with MIN_N or more equal_count and share_equal
---                                  (the two rates equal after rounding to 4 places); groups: all, by OOS year, by NM2_MATCH_LEVEL
+--   I6_EQUAL_TO_V4                 units with both NM2_RATE and NEW_MONEY_RATE_AT_OOS: n, and for a group with MIN_N or more (and no group under MIN_N in
+--                                  its breakdown; for 'all', in any breakdown) equal_count and share_equal (the two rates equal after rounding to
+--                                  4 places); groups: all, by OOS year, by NM2_MATCH_LEVEL
 -- Not in this file (as in sql/16_new_money_eda.sql): the cohort block and the plan-linkage counts.
 
 USE ROLE rl_ssdb_prod_life_annuities_analytics_pii_rw;
@@ -84,6 +89,7 @@ SELECT 'I1_NG2' AS SECTION
     , LB_NG2 AS ITEM
     , K_NG2 AS SORT_KEY
     , 'POLICY_RENEWAL_CREDITING_RATE-NM2_RATE' AS COLUMN_NAME
+    , 0 AS GATED
     , L, X, C, D, AV
 FROM SSDB_PROD.LR_STRATEGY.tmp18_base
 UNION ALL
@@ -91,6 +97,7 @@ SELECT 'I2_NG2_BY_OOS_YEAR'
     , LB_NG2 || '|' || COALESCE(CAST(OOS_Y AS VARCHAR), 'null')
     , K_NG2 * 100000 + COALESCE(OOS_Y, 99999)
     , 'NG2|POLICY_OUT_OF_SURRENDER_DATE'
+    , 1
     , L, X, C, D, AV
 FROM SSDB_PROD.LR_STRATEGY.tmp18_base;
 
@@ -100,7 +107,9 @@ SELECT
     , ITEM
     , COLUMN_NAME
     , MIN(SORT_KEY) AS SORT_KEY
+    , MAX(GATED) AS GATED
     , COUNT(*) AS N
+    , MIN(COUNT(*)) OVER (PARTITION BY SECTION) AS MIN_N_SECTION
     , SUM(L) AS NL
     , SUM(X) AS NX
     , SUM(C) AS NC
@@ -110,7 +119,8 @@ SELECT
 FROM SSDB_PROD.LR_STRATEGY.tmp18_dim
 GROUP BY SECTION, ITEM, COLUMN_NAME;
 
--- The result rows of the dimensions: n always; the other metrics only for a group with MIN_N or more units.
+-- The result rows of the dimensions: n always; the other metrics only for a group with MIN_N or more units, and for a gated section (I2) only when
+-- every group of the section has MIN_N or more.
 CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp18_out_d AS
 SELECT
     A.SECTION
@@ -134,7 +144,7 @@ CROSS JOIN (VALUES
     ('n', 1), ('lapse_90_count', 2), ('lapse_90_rate', 3), ('exchange_90_rate', 4), ('cash_90_rate', 5), ('death_90_rate', 6)
     , ('lapse_90_rate_av_weighted', 7)
 ) M(METRIC, ORD)
-WHERE M.ORD = 1 OR A.N >= P.MIN_N;
+WHERE M.ORD = 1 OR (A.N >= P.MIN_N AND (A.GATED = 0 OR A.MIN_N_SECTION >= P.MIN_N));
 
 -- ====================================================================================================
 -- I0. Coverage. One row per group with its units (N) and the units of the group it is a share of (DEN); n always, share for N >= MIN_N.
@@ -264,16 +274,17 @@ WHERE M.ORD = 1 OR A.N >= P.MIN_N;
 
 -- ====================================================================================================
 -- I6_EQUAL_TO_V4. Units with both NM2_RATE and NEW_MONEY_RATE_AT_OOS; EQ = 1 when the two rates are equal after rounding to 4 places.
+-- BRK = the breakdown of the group; the counts of a group are shown only when no group of its breakdown (for 'all': of any breakdown) is under MIN_N.
 -- ====================================================================================================
 CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp18_eq AS
-SELECT 'all' AS ITEM, CAST(0 AS DOUBLE) AS SORT_KEY, COUNT(*) AS N, SUM(EQ) AS NEQ
+SELECT 'all' AS ITEM, 'all' AS BRK, CAST(0 AS DOUBLE) AS SORT_KEY, COUNT(*) AS N, SUM(EQ) AS NEQ
 FROM (
     SELECT CASE WHEN ROUND(NM2, 4) = ROUND(NMR, 4) THEN 1 ELSE 0 END AS EQ
     FROM SSDB_PROD.LR_STRATEGY.tmp18_base
     WHERE NM2 IS NOT NULL AND NMR IS NOT NULL
 ) T
 UNION ALL
-SELECT 'oos_year|' || COALESCE(CAST(OOS_Y AS VARCHAR), 'null'), CAST(100000 + COALESCE(OOS_Y, 99999) AS DOUBLE), COUNT(*), SUM(EQ)
+SELECT 'oos_year|' || COALESCE(CAST(OOS_Y AS VARCHAR), 'null'), 'oos_year', CAST(100000 + COALESCE(OOS_Y, 99999) AS DOUBLE), COUNT(*), SUM(EQ)
 FROM (
     SELECT OOS_Y, CASE WHEN ROUND(NM2, 4) = ROUND(NMR, 4) THEN 1 ELSE 0 END AS EQ
     FROM SSDB_PROD.LR_STRATEGY.tmp18_base
@@ -281,7 +292,7 @@ FROM (
 ) T
 GROUP BY OOS_Y
 UNION ALL
-SELECT 'level|' || CAST(LVL AS VARCHAR), CAST(200000 + LVL AS DOUBLE), COUNT(*), SUM(EQ)
+SELECT 'level|' || CAST(LVL AS VARCHAR), 'level', CAST(200000 + LVL AS DOUBLE), COUNT(*), SUM(EQ)
 FROM (
     SELECT LVL, CASE WHEN ROUND(NM2, 4) = ROUND(NMR, 4) THEN 1 ELSE 0 END AS EQ
     FROM SSDB_PROD.LR_STRATEGY.tmp18_base
@@ -302,10 +313,15 @@ SELECT
     END AS VALUE
     , A.SORT_KEY AS SORT_KEY
     , M.ORD AS ORD
-FROM SSDB_PROD.LR_STRATEGY.tmp18_eq A
+FROM (
+    SELECT
+        E.*
+        , CASE WHEN E.BRK = 'all' THEN MIN(E.N) OVER () ELSE MIN(E.N) OVER (PARTITION BY E.BRK) END AS MIN_N_BRK
+    FROM SSDB_PROD.LR_STRATEGY.tmp18_eq E
+) A
 CROSS JOIN SSDB_PROD.LR_STRATEGY.tmp18_param P
 CROSS JOIN (VALUES ('n', 1), ('equal_count', 2), ('share_equal', 3)) M(METRIC, ORD)
-WHERE M.ORD = 1 OR A.N >= P.MIN_N;
+WHERE M.ORD = 1 OR (A.N >= P.MIN_N AND A.MIN_N_BRK >= P.MIN_N);
 
 -- ====================================================================================================
 -- RESULT: everything, ordered by section then the group's order (the order columns are dropped).

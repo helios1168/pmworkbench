@@ -11,6 +11,9 @@
 --   POLICY_INITIAL_CREDITING_RATE), initial premium (DSHIR_PRN_DEPOSIT, the column v3 carries as POLICY_INITIAL_PREMIUM_AMT), product description
 --   (PROD_DESC_SHORT of the policy through the POP join of sql/11_master_v3.sql, same filters; null for a policy outside that population).
 --   A policy with several descriptions in that join gets the lowest and is counted (policies_with_several_descs).
+--   One row per issue: the details / product joins can return several rows for one issue (a repeated details or product row); the set keeps one per issue
+--   after those joins (the lowest company, plan, term, in that order, a null term last, as sql/11_master_v3.sql keeps one row per policy), so the medians
+--   and NM2_ISSUE_N count each issue once. The issues that had more than one such row are counted (issues_with_several_metadata_rows).
 -- Added columns:
 --   NM2_RATE           median issue rate of the unit's own (company, plan) over the issues dated within 30 days either side of
 --                      POLICY_OUT_OF_SURRENDER_DATE (level 1); if none, the same pooled over the sister plans (level 2): same company, other plan,
@@ -131,6 +134,8 @@ SELECT
     , PD.N_PD
     , SPLIT_PART(PD.PD, ' ', 1) AS W1
     , CASE WHEN PD.PD LIKE '%MVA%' THEN 1 ELSE 0 END AS MVA
+    -- rows this issue had after the metadata joins (counted before the pick below)
+    , COUNT(*) OVER (PARTITION BY ISS.DSHIR_REC_POL_NUMB) AS N_META
 FROM ISS
 JOIN DET
     ON ISS.DSHIR_REC_POL_NUMB = DET.DSMAR_REC_POL_NUMB
@@ -138,7 +143,12 @@ JOIN PROD_DET
     ON DET.DSMAR_REC_COMPANY = PROD_DET.DSPLR_REC_COMPANY
     AND DET.DSMAR_PLAN = PROD_DET.DSPLR_REC_PLAN
 LEFT JOIN SSDB_PROD.LR_STRATEGY.tmp17_pd PD
-    ON ISS.DSHIR_REC_POL_NUMB = PD.POLICY_NUM;
+    ON ISS.DSHIR_REC_POL_NUMB = PD.POLICY_NUM
+-- One row per issue: every carried field is in the order, so the pick is the same whatever the row order.
+QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY ISS.DSHIR_REC_POL_NUMB
+    ORDER BY DET.DSMAR_REC_COMPANY ASC NULLS LAST, DET.DSMAR_PLAN ASC NULLS LAST, PROD_DET.SURRENDER_CHARGE_PERIOD ASC NULLS LAST
+) = 1;
 
 -- The units of v4 with what the match needs: the window, the first word and MVA flag of the description, the band of the account value.
 CREATE OR REPLACE TEMPORARY TABLE SSDB_PROD.LR_STRATEGY.tmp17_u AS
@@ -269,6 +279,10 @@ SELECT * FROM (
     UNION ALL
     SELECT 'V5_ISSUE_SET', 'issues', CAST(NULL AS VARCHAR), 'issue_count', COUNT(*)::VARCHAR
     FROM SSDB_PROD.LR_STRATEGY.tmp17_iss
+    UNION ALL
+    SELECT 'V5_ISSUE_SET', 'issues', 'POLICY_NUM', 'issues_with_several_metadata_rows', COUNT(*)::VARCHAR
+    FROM SSDB_PROD.LR_STRATEGY.tmp17_iss
+    WHERE N_META > 1
     UNION ALL
     SELECT 'V5_ISSUE_SET', 'issues', 'POLICY_NUM', 'policies_with_several_descs', COUNT(*)::VARCHAR
     FROM SSDB_PROD.LR_STRATEGY.tmp17_pd

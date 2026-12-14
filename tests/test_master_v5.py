@@ -12,6 +12,8 @@ Issues (date, rate in percent, premium; plan, description):
                   07-02 99.0; an issue with no rate in the window (never counted)
   PB "ALPHA 2":   06-01 8.0 / 300000          PC "ALPHA 3 MVA": 06-02 3.0 / 50        PD "ALPHA 4" (hold 5): 06-01 2.0 / 50
   PE (CO2) "ALPHA 5": 06-01 1.0 / 50          PF "BETA 1": 06-01 40.0 / 50           PG "ALPHA 7": 06-10 9.0 / 50
+  Repeated metadata: the PA 05-02 issue has its details row twice, plan PG has its product (hold schedule) row twice; 2 issues with several rows, and every
+  hand-worked median / count below is as if there were one row each (a join with no pick would give PA 4, 4, 5, 7 and PG 9, 9)
   PH (a policy outside the population, no description): 06-01 30.0 / 50
   PX two policies, "ALPHA 8" 06-01 10.0 / 50 and "GAMMA 8" 06-01 20.0 / 50   PZ one policy with two descriptions ("ALPHA 9", "ALPHA 9B"), 2022-01-01
 Run: `uv run --no-project --python <venv python> --with duckdb python tests/run_all.py`.
@@ -78,9 +80,15 @@ ISSUES = []
 PCODES = {}  # description code -> (plan, short)
 
 
-def issue(plan, d, rate_pct, prem, pc, co="CO1", dup=False):
+DUPDET = set()  # issue keys whose details row is repeated
+DUPPLAN = {"PG"}  # plans whose product row is repeated
+
+
+def issue(plan, d, rate_pct, prem, pc, co="CO1", dup=False, ddet=False):
     k = key()
     ISSUES.append((k, plan, co, d, None if rate_pct is None else rate_pct / 100, prem, pc, dup))
+    if ddet:
+        DUPDET.add(k)
     return k
 
 
@@ -91,7 +99,7 @@ def desc(pc, plan, short):
 for p, short in (("PA", "ALPHA 1"), ("PB", "ALPHA 2"), ("PC", "ALPHA 3 MVA"), ("PD", "ALPHA 4"), ("PE", "ALPHA 5"), ("PF", "BETA 1"), ("PG", "ALPHA 7")):
     desc("C" + p, p, short)
 desc("CX1", "PX", "ALPHA 8"), desc("CX2", "PX", "GAMMA 8"), desc("CZ", "PZ", "ALPHA 9B"), desc("CZ", "PZ", "ALPHA 9")
-issue("PA", D(2022, 5, 2), 4.0, 50.0, "CPA", dup=True)
+issue("PA", D(2022, 5, 2), 4.0, 50.0, "CPA", dup=True, ddet=True)
 issue("PA", D(2022, 6, 15), 5.0, 150000.0, "CPA")
 issue("PA", D(2022, 7, 1), 7.0, 50.0, "CPA")
 issue("PA", D(2022, 5, 1), 99.0, 50.0, "CPA")
@@ -154,7 +162,8 @@ def make(duck):
         rows = [F.tx(k, "K_ISS", V.ymd(d), 1, rate, prem)] + ([F.tx(k, "K_ISS", V.ymd(d), 2, rate, prem)] if dup else [])
         for r in rows:
             duck.execute(f"INSERT INTO FDB_A.FSCH_A.T_TXN VALUES ({', '.join('?' * len(F.TXCOLS))})", list(r))
-        duck.execute("INSERT INTO FDB_A.FSCH_A.T_DET VALUES (?, ?, ?)", [k, co, plan])
+        for _ in range(2 if k in DUPDET else 1):
+            duck.execute("INSERT INTO FDB_A.FSCH_A.T_DET VALUES (?, ?, ?)", [k, co, plan])
         if pc:
             duck.execute("INSERT INTO FDB_B.FSCH_B.T_POP_A VALUES (?, ?, ?, 'SRC', 'WOK', '2017-06-01')", [k, pc, plan])
     for (pc, plan), shorts in PCODES.items():
@@ -163,7 +172,8 @@ def make(duck):
     for plan in {i[1] for i in ISSUES}:
         co = "CO2" if plan == "PE" else "CO1"
         hold = 5 if plan == "PD" else 3
-        duck.execute("INSERT INTO FDB_A.FSCH_A.T_PLAN VALUES (?, ?, " + ", ".join(["?"] * 17) + ")", [co, plan, *([5] * hold + [0] * (17 - hold))])
+        for _ in range(2 if plan in DUPPLAN else 1):
+            duck.execute("INSERT INTO FDB_A.FSCH_A.T_PLAN VALUES (?, ?, " + ", ".join(["?"] * 17) + ")", [co, plan, *([5] * hold + [0] * (17 - hold))])
 
 
 def build():
@@ -195,6 +205,18 @@ def test_every_case_matches_its_hand_worked_row():
         assert near(r["NM2_RATE"], rt) and near(r["NM2_BAND_RATE"], brt), (name, r)
         assert near(r["NG2"], None if rt is None else u["m_rate1"] - rt), name
         assert near(r["NG2_BAND"], None if brt is None else u["m_rate1"] - brt), name
+
+
+def test_a_repeated_details_or_product_row_does_not_change_the_median_the_count_or_the_band_rate():
+    t = v5()[1]
+    assert DUPDET and DUPPLAN, "the data repeats a details row and a product row"
+    u1, u6 = t[CASES["U1"][0]["key_a"]], t[CASES["U6"][0]["key_a"]]
+    # U1 own plan: 4 (details row twice), 5, 7: median 5 over 3 issues; band 0: 4 and 7 -> 5.5
+    assert near(u1["NM2_RATE"], 5.0) and u1["NM2_ISSUE_N"] == 3 and near(u1["NM2_BAND_RATE"], 5.5), u1
+    # U6 pool 4 5 7 8 9 10 over 4 plans (PG product row twice): median 7.5 over 6 issues, band 0: 4 7 9 10 -> 8
+    assert near(u6["NM2_RATE"], 7.5) and u6["NM2_ISSUE_N"] == 6 and near(u6["NM2_BAND_RATE"], 8.0), u6
+    duck = build()[0]
+    assert duck.execute("SELECT COUNT(*), COUNT(DISTINCT ISS_NUM) FROM tmp17_iss").fetchone() == (len(ISSUES), len(ISSUES)), "one row per issue"
 
 
 def test_the_window_has_both_ends_and_an_issue_with_no_rate_is_not_counted():
@@ -238,6 +260,7 @@ def test_the_result_is_five_text_columns_with_counts_only():
     assert got[("V5_ISSUE_SET", "plcd", "plans_without_v4_unit_ambiguous_desc")] == str(COUNTS["ambiguous"])
     assert got[("V5_ISSUE_SET", "plcd", "plans_without_v4_unit_no_desc")] == str(COUNTS["no_desc"])
     assert got[("V5_ISSUE_SET", "key_a", "policies_with_several_descs")] == str(COUNTS["several"])
+    assert got[("V5_ISSUE_SET", "key_a", "issues_with_several_metadata_rows")] == str(len(DUPDET) + sum(1 for i in ISSUES if i[1] in DUPPLAN))
     assert len({r[:4] for r in rows}) == len(rows)
     assert all(c is None or isinstance(c, str) for r in rows for c in r)
     keys = {u["key_a"] for u, *_ in CASES.values()} | {i[0] for i in ISSUES}

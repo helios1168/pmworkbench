@@ -69,14 +69,15 @@ DATA = rows()
 _CACHE = {}
 
 
-def result(min_n=None):
-    if min_n not in _CACHE:
+def result(min_n=None, data=None, tag=None):
+    data = DATA if data is None else data
+    if (min_n, tag) not in _CACHE:
         duck = V.connect()
         for db in ("FDB_A", "FDB_B", "FDB_C"):
             duck.execute(f"ATTACH ':memory:' AS {db}")
             duck.execute(f"CREATE SCHEMA {db}.FSCH_{db[-1]}")
         duck.execute(f"CREATE TABLE FDB_C.FSCH_C.T_V5 ({', '.join(f'{c} {t}' for c, t in COLS)})")
-        for r in DATA:
+        for r in data:
             duck.execute(f"INSERT INTO FDB_C.FSCH_C.T_V5 VALUES ({', '.join('?' * len(COLS))})", [r[c] for c, _ in COLS])
         text = open(SQL_18, encoding="utf-8").read()
         if min_n is not None:
@@ -87,12 +88,12 @@ def result(min_n=None):
         for s in stmts[:-1]:
             duck.execute(s)
         cur = duck.execute(stmts[-1])
-        _CACHE[min_n] = ([c[0] for c in cur.description], cur.fetchall())
-    return _CACHE[min_n]
+        _CACHE[(min_n, tag)] = ([c[0] for c in cur.description], cur.fetchall())
+    return _CACHE[(min_n, tag)]
 
 
-def block(section, item, min_n=None):
-    return {r[3]: r[4] for r in result(min_n)[1] if r[0] == section and r[1] == item}
+def block(section, item, min_n=None, data=None, tag=None):
+    return {r[3]: r[4] for r in result(min_n, data, tag)[1] if r[0] == section and r[1] == item}
 
 
 def ns(section, min_n=None):
@@ -132,7 +133,8 @@ def test_ng2_one_way_and_by_oos_year_buckets_order_and_metrics():
     assert block("I1_NG2", "0.50") == full
     assert block("I1_NG2", "-0.50") == {"n": "9"}, "9 units: n only"
     assert ns("I2_NG2_BY_OOS_YEAR", 1) == {"-0.50|2023": "9", "0.50|2022": "10", "2.00|2023": "1", "null|2022": "2"}
-    assert block("I2_NG2_BY_OOS_YEAR", "0.50|2022") == full
+    assert block("I2_NG2_BY_OOS_YEAR", "0.50|2022", 1) == full
+    assert block("I2_NG2_BY_OOS_YEAR", "0.50|2022") == {"n": "10"}, "a group of 10 but I2 has a group under 10: n only for the whole breakdown"
     for sec in ("I1_NG2", "I2_NG2_BY_OOS_YEAR"):
         assert sum(int(v) for v in ns(sec).values()) == 22, sec  # the population once
 
@@ -165,12 +167,51 @@ def test_i5_quantiles_of_the_differences_by_oos_year():
 
 
 def test_i6_share_of_units_where_the_two_new_money_rates_are_equal():
-    assert block("I6_EQUAL_TO_V4", "all") == {"n": "20", "equal_count": "11", "share_equal": "0.5500"}  # 10 + 1 of 20 units with both rates
+    assert block("I6_EQUAL_TO_V4", "all") == {"n": "20"}, "the level breakdown has a group of 9: the total is n only"
+    assert block("I6_EQUAL_TO_V4", "all", 1) == {"n": "20", "equal_count": "11", "share_equal": "0.5500"}  # 10 + 1 of 20 units with both rates
     assert block("I6_EQUAL_TO_V4", "oos_year|2022") == {"n": "10", "equal_count": "10", "share_equal": "1.0000"}, "4.40000001 equals 4.4 at 4 places"
     assert block("I6_EQUAL_TO_V4", "oos_year|2023") == {"n": "10", "equal_count": "1", "share_equal": "0.1000"}
-    assert block("I6_EQUAL_TO_V4", "level|1") == {"n": "11", "equal_count": "11", "share_equal": "1.0000"}
+    assert block("I6_EQUAL_TO_V4", "level|1") == {"n": "11"}, "11 units but level 2 has 9: n only for both levels"
+    assert block("I6_EQUAL_TO_V4", "level|1", 1) == {"n": "11", "equal_count": "11", "share_equal": "1.0000"}
     assert block("I6_EQUAL_TO_V4", "level|2") == {"n": "9"}, "under 10 units: n only"
     assert block("I6_EQUAL_TO_V4", "level|2", 1) == {"n": "9", "equal_count": "0", "share_equal": "0.0000"}
+
+
+def split_data(**second):
+    """11 units in one NG2 bucket with both rates: 10 as unit() builds them (4 lapses, equal rates) and 1 with `second` (a lapse, unequal rates)."""
+    kw = dict(m_l90=1, NM2_RATE=5.0)
+    kw.update(second)
+    return [unit(m_l90=1 if i < 4 else 0) for i in range(10)] + [unit(**kw)]
+
+
+def only_n(data, tag, section, items):
+    for it in items:
+        assert block(section, it, None, data, tag).keys() == {"n"}, (section, it, block(section, it, None, data, tag))
+
+
+def test_singleton_by_oos_year_cannot_be_recovered_from_i1_and_i2():  # 10 + 1 split of an 11-unit NG2 bucket
+    data = split_data(m_release=D(2023, 6, 1))
+    one = block("I1_NG2", "0.50", None, data, "year_split")
+    assert one["n"] == "11" and one["lapse_90_count"] == "5", "the 11-unit bucket is published (overall lapse count 5)"
+    # the 10-group's count (4) is not published: with 5 it would give the singleton's outcome
+    only_n(data, "year_split", "I2_NG2_BY_OOS_YEAR", ["0.50|2022", "0.50|2023"])
+    assert {r[3] for r in result(None, data, "year_split")[1] if r[0] == "I2_NG2_BY_OOS_YEAR"} == {"n"}
+
+
+def test_singleton_by_oos_year_cannot_be_recovered_from_the_i6_total():  # 10 + 1 split of 11 units with both rates
+    data = split_data(m_release=D(2023, 6, 1))
+    only_n(data, "year_split", "I6_EQUAL_TO_V4", ["oos_year|2022", "oos_year|2023", "all"])  # all: 10 equal of 11, the 10-group: 10 equal
+    assert block("I6_EQUAL_TO_V4", "all", None, data, "year_split") == {"n": "11"}
+    assert block("I6_EQUAL_TO_V4", "level|1", None, data, "year_split")["equal_count"] == "10", "one group of 11 in its breakdown: published"
+
+
+def test_singleton_by_level_cannot_be_recovered_from_the_i6_total_or_the_level_counts():
+    data = split_data(NM2_MATCH_LEVEL=2)
+    only_n(data, "level_split", "I6_EQUAL_TO_V4", ["level|1", "level|2", "all"])
+    assert block("I6_EQUAL_TO_V4", "oos_year|2022", None, data, "level_split") == {"n": "11", "equal_count": "10", "share_equal": "0.9091"}, \
+        "the year breakdown has one group of 11: published"
+    # the same split with MIN_N 1: nothing is small, everything is published
+    assert block("I6_EQUAL_TO_V4", "all", 1, data, "level_split")["equal_count"] == "10"
 
 
 def test_the_file_only_reads_has_full_paths_and_ends_in_one_result():
