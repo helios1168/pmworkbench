@@ -11,7 +11,10 @@ data/safe/fit_e_<yyyymmdd_HHMM>.zip and prints its absolute path:
   manifest.csv      script version, run time, package versions
 All four use the long layout SECTION, ITEM, COLUMN_NAME, METRIC, VALUE (text). DISCLOSURE RULE: a categorical level or a
 calibration cell with fewer than MIN_N (10) units returns its n only. No row-level value is written.
-A model that is singular, separated, does not converge or errors is recorded in metrics.csv (status, error) and the run goes on.
+A column that is a linear combination of earlier ones (a term or company dummy inside the product fixed effect) is dropped before the
+fit: its coefficients.csv row is n and status 'absorbed', and metrics.csv counts them (absorbed_columns). Column order for the check:
+constant, rate variables, product and quarter dummies, then the rest in spec order. A dropped rate variable is status rate_absorbed.
+A model that is separated, does not converge or errors is recorded in metrics.csv (status, error) and the run goes on.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ import zipfile
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from scipy.linalg import solve_triangular
 from statsmodels.tools.sm_exceptions import PerfectSeparationError, PerfectSeparationWarning
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -147,6 +151,34 @@ def design(d, spec, shift=None):
     return np.column_stack([cols[k] for k in names]), names, meta
 
 
+def is_rate(k, spec):
+    """A rate variable of the model: IG_EFF, RG or NG as a linear term, or a dummy of the bucketed one."""
+    return k in spec["lin"] and k in ("IG_EFF", "RG", "NG") or k.split("=")[0] in [v + "_B" for v in spec["bucket"]]
+
+
+def independent_columns(X, names, spec, tol=1e-8):
+    """(indices of the kept columns in X order, names of the dropped ones). Columns are taken in the order: constant, rate variables
+    (linear and bucket dummies), PRODUCT and OOS_QUARTER dummies, the rest in spec order; one is kept only if it is not a linear
+    combination of the kept ones before it (residual below tol of its squared norm, on unit-scaled columns: sequential Cholesky
+    of the Gram matrix, no pivoting), so the earliest columns win."""
+    rank = lambda k: 0 if k == "const" else 1 if is_rate(k, spec) else 2 if k.startswith(("PRODUCT=", "OOS_QUARTER=")) else 3
+    order = sorted(range(len(names)), key=lambda i: (rank(names[i]), i))
+    G = X.T @ X
+    s = np.sqrt(np.diag(G))
+    L, kept = np.zeros((len(order), len(order))), []
+    for i in order:
+        if s[i] == 0:
+            continue
+        k = len(kept)
+        w = solve_triangular(L[:k, :k], G[kept, i] / (s[kept] * s[i]), lower=True) if k else np.empty(0)
+        r = 1 - w @ w
+        if r > tol:
+            L[k, :k], L[k, k] = w, np.sqrt(r)
+            kept.append(i)
+    keep = sorted(kept)
+    return keep, [names[i] for i in range(len(names)) if i not in set(keep)]
+
+
 def ame(b, cov, X, Z):
     """Average marginal effect of a linear variable and its delta-method SE: Z = X(variable + 1) - X."""
     p = 1 / (1 + np.exp(-(X @ b)))
@@ -181,10 +213,13 @@ def fit_one(df, name, spec):
         if len(d) == 0:
             raise ValueError("no rows")
         X, names, meta = design(d, spec)
-        rank = np.linalg.matrix_rank(X)
-        if rank < X.shape[1]:
-            add("fit", "", "status", "singular"), add("fit", "", "error", f"rank {rank} of {X.shape[1]} columns")
+        keep, absorbed = independent_columns(X, names, spec)
+        add("fit", "", "absorbed_columns", len(absorbed))
+        lost = [k for k in absorbed if is_rate(k, spec)]
+        if lost:
+            add("fit", "", "status", "rate_absorbed"), add("fit", "", "error", "rate variable(s) in the span of earlier columns: " + ", ".join(lost))
             return coef, m, calib
+        X, names = X[:, keep], [names[i] for i in keep]
         groups = pd.factorize(d["OOS_MONTH"])[0]
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -205,6 +240,9 @@ def fit_one(df, name, spec):
         return coef, m, calib
     b, cov = res.params, res.cov_params()
     ci = res.conf_int()
+    for k in absorbed:
+        col, n = meta[k]
+        coef.append((name, k, col, "n", str(len(d) if n is None else n))), coef.append((name, k, col, "status", "absorbed"))
     for i, k in enumerate(names):
         col, n = meta[k]
         c = lambda metric, value: coef.append((name, k, col, metric, str(value)))
@@ -220,7 +258,7 @@ def fit_one(df, name, spec):
         add("fit", "", "warnings", clean("; ".join(sorted({w.category.__name__ for w in caught}))))
     for v in spec["lin"]:
         if v in ("IG_EFF", "RG", "NG"):
-            est, se = ame(b, cov, X, design(d, spec, {v: 1.0})[0] - X)
+            est, se = ame(b, cov, X, design(d, spec, {v: 1.0})[0][:, keep] - X)
             add("ame_x100", v, "estimate", fmt(100 * est)), add("ame_x100", v, "se", fmt(100 * se))
     if spec["calib"]:
         d["_p"] = res.predict(X)

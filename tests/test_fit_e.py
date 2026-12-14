@@ -129,16 +129,56 @@ def test_disclosure():
     assert fit_e.term10_rows(50, 5)[1][4] == "0.1000"
 
 
-def test_singular_is_recorded_not_raised():
-    raw, _ = sim(4000, seed=3)
-    raw["CMP_SHORT_NAME"] = np.where(raw["PROD_DESC_SHORT"] == "P3", "C2", "C1")  # company dummy = product dummy
-    df = fit_e.prepare(raw)
-    no_cmp = dict(fit_e.E1, cat=[c for c in fit_e.CAT if c != "CMP_SHORT_NAME"])
-    coef, met, _ = fit_e.fit_all(df, {"E1": fit_e.E1, "E2x": no_cmp})
-    assert val(met, "E1", "fit", "", "status") == "singular"
-    assert "rank" in val(met, "E1", "fit", "", "error")
-    assert not [r for r in coef if r[0] == "E1"]
-    assert val(met, "E2x", "fit", "", "status") == "ok" and [r for r in coef if r[0] == "E2x"]
+def sim_nested(n=20000, seed=9):
+    """Each product has one term and one company; P5 is all-qualified. True term slope of RG: -0.4, +0.15 more in term 5."""
+    rng = np.random.default_rng(seed)
+    raw, _ = sim(n, seed)
+    where = {"P1": (3, "C1"), "P2": (3, "C2"), "P3": (5, "C1"), "P4": (5, "C2"), "P5": (5, "C1")}
+    raw["PROD_DESC_SHORT"] = rng.choice(list(where), n)
+    raw["SURRENDER_CHARGE_PERIOD"] = [where[p][0] for p in raw["PROD_DESC_SHORT"]]
+    raw["CMP_SHORT_NAME"] = [where[p][1] for p in raw["PROD_DESC_SHORT"]]
+    raw["Q_NQ_IND"] = np.where(raw["PROD_DESC_SHORT"] == "P5", "Q", rng.choice(["Q", "N"], n))
+    eta = (-4.5 + 0.5 * raw["IG_EFF"] - 0.4 * raw["RG"] + 0.15 * raw["RG"] * (raw["SURRENDER_CHARGE_PERIOD"] == 5)
+           + 0.3 * np.log1p(raw["OUT_OF_SURRENDER_ACCOUNT_VALUE"]) + raw["PROD_DESC_SHORT"].map(PROD | {"P5": 0.1}) + raw["OOS_QUARTER"].map(QTR))
+    raw["LAPSE_90"] = (rng.random(n) < 1 / (1 + np.exp(-eta))).astype(float)
+    return raw
+
+
+def test_nested_controls_are_absorbed():
+    df = fit_e.prepare(sim_nested())
+    coef, met, _ = fit_e.fit_all(df, {"E1": fit_e.E1, "E3": fit_e.MODELS["E3"], "E5x": fit_e.MODELS["E5x"]})
+    assert {val(met, m, "fit", "", "status") for m in ("E1", "E3", "E5x")} == {"ok"}
+    for m in ("E1", "E3"):
+        for col in ("TERM", "CMP_SHORT_NAME"):
+            rows = [r for r in coef if r[0] == m and r[1].startswith(col + "=")]
+            assert rows and {r[3] for r in rows} == {"n", "status"} and {r[4] for r in rows if r[3] == "status"} == {"absorbed"}, (m, col, rows)
+        assert val(met, m, "fit", "", "absorbed_columns") == "2"
+    assert not [r for r in coef if r[0] == "E1" and r[1].startswith("Q_NQ_IND") and r[3] == "status"]  # not nested: estimated
+    assert val(met, "E5x", "fit", "", "absorbed_columns") == "2"
+    for k, t in (("IG_EFF", 0.5), ("RG", -0.4)):
+        assert abs(float(val(coef, "E1", k, k, "estimate")) - t) < 0.1, k
+    assert abs(float(val(met, "E1", "ame_x100", "RG", "estimate"))) > 0  # AME on the reduced design
+    (inter,) = {r[1] for r in coef if r[0] == "E3" and r[1].startswith("RG:TERM=")}
+    t = 0.15 if inter.endswith("=5") else -0.15
+    assert abs(float(val(coef, "E3", inter, "RG|SURRENDER_CHARGE_PERIOD", "estimate")) - t) < 0.1, inter
+
+
+def test_independent_columns_match_rank():
+    raw = sim_nested(6000, seed=4)
+    d = fit_e.prepare(raw)
+    X, names, _ = fit_e.design(d, fit_e.E1)
+    keep, dropped = fit_e.independent_columns(X, names, fit_e.E1)
+    assert len(keep) == np.linalg.matrix_rank(X[:, keep]) == np.linalg.matrix_rank(X) and len(keep) + len(dropped) == len(names)
+    assert {k.split("=")[0] for k in dropped} == {"TERM", "CMP_SHORT_NAME"}
+    assert all(not k.startswith(("PRODUCT=", "OOS_QUARTER=")) and k not in ("const", "IG_EFF", "RG") for k in dropped)
+
+
+def test_rate_variable_in_span_is_flagged():
+    raw = sim_nested(3000, seed=6)
+    raw["RG"] = 2 * raw["IG_EFF"]  # RG comes after IG_EFF: it is the one lost
+    coef, met, _ = fit_e.fit_all(fit_e.prepare(raw), {"E1": fit_e.E1, "E2": fit_e.MODELS["E2"]})
+    assert val(met, "E1", "fit", "", "status") == "rate_absorbed" and "RG" in val(met, "E1", "fit", "", "error")
+    assert not [r for r in coef if r[0] in ("E1", "E2")] and val(met, "E2", "fit", "", "status") == "rate_absorbed"
 
 
 def test_separation_is_recorded():
