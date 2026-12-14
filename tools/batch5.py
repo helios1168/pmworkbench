@@ -10,7 +10,7 @@ One pull (f5_inputs.SQL_DATA, imported inside pull() only, no key column) plus t
   coefficients.csv  per fit: estimate, se, z, p (OOS-month clustered); WALD: F2's NB_TK = YC
   monthly.csv       (TRAIN | TEST, model, YYYY-MM, metric, value): n actual_rate predicted_rate actual_av predicted_av
   calibration.csv   (TRAIN | TEST, model, decile 0..9 of the predicted probability, metric, value): n actual_rate predicted_rate
-Models: F1 (IG_EFF, RG, T1, TREND, NB-T1), F2 (same but NB-TK and YC = TK-T1 instead), TERM_BASE (training lapse rate by term), TERM_4Q (same, last four
+Models: F1 (IG_EFF, RG, T1, TREND, LOG_AV, NB-T1, plus the categorical controls incl. AVBAND), F2 (same but NB-TK and YC = TK-T1 instead), TERM_BASE (training lapse rate by term), TERM_4Q (same, last four
 training quarters, TERM_BASE where a term has under MIN_POOL rows there). TRAIN = OOS date through 2025-09-30, GAP (dropped) to 2026-01-31, TEST from 2026-02-01,
 mature 90-day outcomes only. Every level, pooling and reference is derived from the TRAIN rows; no test value is used to fit, pool or select.
 The pricing cutoff of a row is the 14th of the calendar month before its out-of-surrender month; DECISION_DATE is that same pricing date (fatal if null or different).
@@ -49,7 +49,7 @@ NUMS = ["LAPSE_90", "SURRENDER_CHARGE_PERIOD", "POLICY_RENEWAL_CREDITING_RATE", 
 AV = "OUT_OF_SURRENDER_ACCOUNT_VALUE"
 TRAIN_END, TEST_START, Q4_START = pd.Timestamp("2025-09-30"), pd.Timestamp("2026-02-01"), pd.Timestamp("2024-10-01")
 FITS = {"F1": ["NB_T1"], "F2": ["NB_TK", "YC"]}
-BASE_LIN = ["IG_EFF", "RG", "T1", "TREND"]
+BASE_LIN = ["IG_EFF", "RG", "T1", "TREND", "LOG_AV"]
 CATS = ["TERM", "CMP_SHORT_NAME", "Q_NQ_IND", "AGEBAND", "INITIAL_ROW_NULL_CODE", "CHANNEL", "PRODUCT", "AVBAND"]
 MODELS = ("F1", "F2", "TERM_BASE", "TERM_4Q")
 NEEDED = ["LAPSE_90", "IG_EFF", "POLICY_RENEWAL_CREDITING_RATE", "T1", "TK", "NB", "LOG_AV", "SURRENDER_CHARGE_PERIOD", "CMP_SHORT_NAME", "Q_NQ_IND",

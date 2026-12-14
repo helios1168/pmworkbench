@@ -193,6 +193,8 @@ def test_f1_nested_in_f2_and_wald_matches_statsmodels():
     tr = d[idx]
     f1, f2 = (batch5.fit_model(tr, batch5.BASE_LIN + e, sch) for e in (["NB_T1"], ["NB_TK", "YC"]))
     assert f2["res"].llf >= f1["res"].llf - 1e-8 and abs(f1["res"].llf - f2["res"].llf) > 1e-9  # nested, and the extra term is a real one
+    for m in (f1, f2):  # the continuous log account value is a fitted coefficient row, next to the AVBAND dummies
+        assert "LOG_AV" in m["names"] and "LOG_AV" not in m["absorbed"] and any(k.startswith("AVBAND=") for k in m["names"])
     est, se, stat, p = batch5.wald_equal(f2, "NB_TK", "YC")
     c = np.zeros((1, len(f2["b"])))
     c[0, f2["names"].index("NB_TK")], c[0, f2["names"].index("YC")] = 1, -1
