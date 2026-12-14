@@ -3,9 +3,10 @@ test_fit_e.py -- `tools/fit_e.py` on simulated data, no database.
 
 The frame is simulated with known coefficients (IG_EFF 0.5, RG -0.4, LOG_AV 0.3, product and quarter effects) and put through
 prepare() and the fitting functions as the script does after the pull. The pull's SQL is run on a made-up table in DuckDB (names
-swapped) as a smoke test of its syntax and of the selection, AGE80, quarter and month columns. Checked: estimates close to the
-truth, the AME against the truth, the disclosure rule (coefficient levels and calibration cells), a singular model recorded
-while the next one is fitted, the zip's four files and layout, and that no row-level value is in them.
+swapped) as a smoke test of its syntax and of the selection, AGEBAND, quarter, month and cohort columns. Checked: estimates close to
+the truth, the AME against the truth, the disclosure rule (coefficient levels and calibration cells), the cohort-clustered covariance
+(equal to statsmodels' own cluster fit for the same groups; its columns, cluster counts and failure record), E10, a singular model
+recorded while the next one is fitted, the zip's four files and layout, and that no row-level value is in them.
 Run: `uv run --no-project --python <venv python> --with duckdb --with pandas --with statsmodels python tests/run_all.py`.
 """
 from __future__ import annotations
@@ -28,6 +29,7 @@ import fit_e  # noqa: E402
 TRUE = {"IG_EFF": 0.5, "RG": -0.4, "LOG_AV": 0.3}
 PROD = {"P1": 0.0, "P2": 0.5, "P3": -0.4, "P4": 0.2}
 QTR = {"2022Q1": 0.0, "2022Q2": 0.3, "2022Q3": -0.2, "2022Q4": 0.1}
+AGEBANDS = ["1_lt_60", "2_60_to_64", "3_65_to_69", "4_70_to_74", "5_75_to_79", "6_80_plus", "missing"]
 _cache = {}
 
 
@@ -50,12 +52,16 @@ def sim(n=30000, seed=7):
     exch = lapse * (rng.random(n) < 0.4)
     death = ((rng.random(n) < 0.02) & (lapse == 0)).astype(float)
     match = rng.choice([1, 2, 3], n)
+    band = rng.choice([1, 2, np.nan], n)
     df = pd.DataFrame({
-        "IG_EFF": ig, "RG": rg, "NG": np.where(match < 3, rg + rng.normal(0, 0.5, n), np.nan), "OUT_OF_SURRENDER_ACCOUNT_VALUE": av,
+        "IG_EFF": ig, "RG": rg, "NG2": np.where(match < 3, rg + rng.normal(0, 0.5, n), np.nan),
+        "NG2_BAND": np.where(np.isnan(band), np.nan, rg + rng.normal(0, 0.5, n)), "NM2_BAND_LEVEL": band,
+        "OUT_OF_SURRENDER_ACCOUNT_VALUE": av,
         "SURRENDER_CHARGE_PERIOD": rng.choice([3, 5], n), "CMP_SHORT_NAME": cmp_, "Q_NQ_IND": rng.choice(["Q", "N"], n),
         "INITIAL_ROW_NULL_CODE": rng.choice([0, 1], n, p=[0.9, 0.1]), "DIST_CH": rng.choice(["D1", "D2", None], n),
-        "PROD_DESC_SHORT": prod, "NM_MATCH_LEVEL": match, "LAPSE_90": lapse, "EXCHANGE_90": exch, "CASH_90": lapse - exch,
-        "DEATH_90": death, "ANNUIT_90": 0.0, "AGE80": rng.choice([0, 1], n), "OOS_QUARTER": qtr, "OOS_MONTH": month})
+        "PROD_DESC_SHORT": prod, "NM2_MATCH_LEVEL": match, "LAPSE_90": lapse, "EXCHANGE_90": exch, "CASH_90": lapse - exch,
+        "DEATH_90": death, "ANNUIT_90": 0.0, "AGEBAND": rng.choice(AGEBANDS, n), "OOS_QUARTER": qtr, "OOS_MONTH": month,
+        "COHORT": rng.choice([f"coh{i}" for i in range(150)] + [None], n)})
     return df, p
 
 
@@ -96,8 +102,9 @@ def test_ame_matches_truth():
         assert abs(est - 100 * b * np.mean(p * (1 - p))) < 0.8, (v, est)
         assert 0 < se < 1
     assert not [r for r in met if r[0] == "E6" and r[1] == "ame_x100"]  # bucket dummies: no linear term
-    assert val(met, "E8", "ame_x100", "NG", "estimate") and not [r for r in met if r[0] == "E8" and r[2] == "RG" and r[1] == "ame_x100"]
-    assert {r[2] for r in met if r[0] == "E9" and r[1] == "ame_x100"} == {"IG_EFF", "RG", "NG"}
+    assert val(met, "E8", "ame_x100", "NG2", "estimate") and not [r for r in met if r[0] == "E8" and r[2] == "RG" and r[1] == "ame_x100"]
+    assert {r[2] for r in met if r[0] == "E9" and r[1] == "ame_x100"} == {"IG_EFF", "RG", "NG2"}
+    assert {r[2] for r in met if r[0] == "E10" and r[1] == "ame_x100"} == {"IG_EFF", "RG", "NG2_BAND"}
 
 
 def test_model_rows_and_drops():
@@ -107,7 +114,11 @@ def test_model_rows_and_drops():
     assert int(val(met, "E1", "fit", "", "dropped")) == 0  # a null channel is 'missing', not a drop
     assert int(val(met, "E5x", "fit", "", "excluded")) == int((df["Q_NQ_IND"] != "N").sum())
     assert int(val(met, "E7", "fit", "", "excluded")) == int((df["DEATH_90"] == 1).sum())
-    assert int(val(met, "E8", "fit", "", "excluded")) == int((df["NM_MATCH_LEVEL"] == 3).sum())
+    assert int(val(met, "E8", "fit", "", "excluded")) == int((df["NM2_MATCH_LEVEL"] == 3).sum())
+    assert int(val(met, "E10", "fit", "", "excluded")) == int(df["NM2_BAND_LEVEL"].isna().sum()), "E10 keeps the rows with a band level"
+    assert int(val(met, "E10", "fit", "", "dropped")) == 0
+    assert any(r[0] == "E10" and r[1] == "NG2_BAND" for r in coef) and not any(r[0] == "E10" and r[1] in ("NG2", "NG") for r in coef)
+    assert any(r[0] == "E8" and r[1] == "NG2" for r in coef) and not any(r[0] in ("E8", "E9") and r[1] == "NG2_BAND" for r in coef)
     assert {r[1] for r in coef if r[0] == "E1" and r[1].startswith("CHANNEL=")} & {"CHANNEL=missing", "CHANNEL=D1", "CHANNEL=D2"}
     assert not [r for r in coef if r[0] == "E5x" and r[1].startswith("Q_NQ_IND")]  # one level: no dummy
 
@@ -117,13 +128,13 @@ def test_disclosure():
     small = [r for r in coef if r[0] == "E1" and r[1] == "CMP_SHORT_NAME=C3"]
     assert [(r[3], r[4]) for r in small] == [("n", "5")], small
     big = [r for r in coef if r[0] == "E1" and r[1] in ("CMP_SHORT_NAME=C1", "CMP_SHORT_NAME=C2")]  # one of them is the reference
-    assert {r[3] for r in big} == {"n", "estimate", "se", "z", "p", "ci_low", "ci_high"}
+    assert {r[3] for r in big} == {"n", "estimate", "se", "z", "p", "ci_low", "ci_high", "se_cohort", "z_cohort", "p_cohort"}
     cell = [r for r in cal if r[0] == "E1" and r[1] == "15.00" and r[2] == "RG"]
     assert [(r[3], r[4]) for r in cell] == [("n", "3")], cell
     full = [r for r in cal if r[0] == "E1" and r[2] == "RG" and r[1] == "2.50"]
     assert {r[3] for r in full} == {"n", "mean_predicted", "actual_rate"}
-    assert {r[0] for r in cal} == {"E1", "E8", "E9"}
-    assert {r[2] for r in cal if r[0] == "E1"} == {"RG", "NG"}
+    assert {r[0] for r in cal} == {"E1", "E8", "E9", "E10"}
+    assert {r[2] for r in cal if r[0] == "E1"} == {"RG", "NG2"} and {r[2] for r in cal if r[0] == "E10"} == {"RG", "NG2", "NG2_BAND"}
     t = fit_e.term10_rows(7, 2)
     assert t == [("TERM10", "population", "SURRENDER_CHARGE_PERIOD", "n", "7")]
     assert fit_e.term10_rows(50, 5)[1][4] == "0.1000"
@@ -193,7 +204,8 @@ def test_prepare_pools_and_converts():
     n = 300
     raw = pd.DataFrame({c: [Decimal("1.5")] * n for c in fit_e.NUMERIC})
     raw["SURRENDER_CHARGE_PERIOD"] = [Decimal(5)] * 150 + [Decimal(7)] * 150
-    raw["AGE80"], raw["INITIAL_ROW_NULL_CODE"] = [Decimal(1)] * n, [Decimal(0)] * n
+    raw["AGEBAND"], raw["INITIAL_ROW_NULL_CODE"] = ["6_80_plus"] * n, [Decimal(0)] * n
+    raw["COHORT"] = ["c1"] * 250 + [None] * 50
     raw["OUT_OF_SURRENDER_ACCOUNT_VALUE"] = [Decimal(0)] * 100 + [Decimal(24999)] * 50 + [Decimal(50000)] * 50 + [Decimal(1000000)] * 50 + [None] * 50
     raw["DIST_CH"] = ["A"] * 150 + ["B"] * 99 + [None] * 51  # null -> missing (51 < 100 -> other); B has 99 -> other
     raw["PROD_DESC_SHORT"] = ["X"] * 150 + ["Y"] * 99 + ["Z"] * 51  # per term: X 150 in term 5; Y, Z in term 7: 99 and 51
@@ -205,6 +217,7 @@ def test_prepare_pools_and_converts():
     assert df["AVBAND"].iloc[0] == "1_lt_25k" and df["AVBAND"].iloc[100] == "1_lt_25k" and df["AVBAND"].iloc[150] == "3_50k_to_100k"
     assert df["AVBAND"].iloc[200] == "6_1m_plus" and pd.isna(df["AVBAND"].iloc[250])
     assert df["LOG_AV"].iloc[0] == 0 and np.isnan(df["LOG_AV"].iloc[250])
+    assert set(df["COHORT"]) == {"c1", "missing"} and df["AGEBAND"].iloc[0] == "6_80_plus"
 
 
 def test_zip_files_and_no_row_values():
@@ -217,7 +230,7 @@ def test_zip_files_and_no_row_values():
             tables = {n: list(csv.reader(io.StringIO(z.read(n).decode("utf-8")))) for n in z.namelist()}
     for name, rows in tables.items():
         assert rows[0] == fit_e.LAYOUT and all(len(r) == 5 for r in rows), name
-        assert len(rows) < 400  # a long file of aggregates, nowhere near the rows
+        assert len(rows) < 800  # a long file of aggregates, nowhere near the rows
     values = {r[4] for rows in tables.values() for r in rows[1:]}
     row_level = {f"{v:.6g}" for c in ("RG", "IG_EFF", "OUT_OF_SURRENDER_ACCOUNT_VALUE") for v in raw[c].iloc[:200]}
     assert not values & row_level
@@ -230,28 +243,94 @@ def test_zip_files_and_no_row_values():
 def test_sql_in_duckdb():
     import duckdb
     con = duckdb.connect()
-    con.execute("""CREATE TABLE t4 (IN_FORCE_AT_OOS INT, OOS_BEFORE_2021 INT, SURRENDER_CHARGE_PERIOD INT, OWNER_DATE_OF_BIRTH DATE,
-        POLICY_OUT_OF_SURRENDER_DATE DATE, IG_EFF DOUBLE, RG DOUBLE, NG DOUBLE, OUT_OF_SURRENDER_ACCOUNT_VALUE DOUBLE, CMP_SHORT_NAME VARCHAR,
-        Q_NQ_IND VARCHAR, INITIAL_ROW_NULL_CODE INT, DIST_CH VARCHAR, PROD_DESC_SHORT VARCHAR, NM_MATCH_LEVEL INT, LAPSE_90 INT,
-        EXCHANGE_90 INT, CASH_90 INT, DEATH_90 INT, ANNUIT_90 INT)""")
+    con.execute("""CREATE TABLE t5 (IN_FORCE_AT_OOS INT, OOS_BEFORE_2021 INT, SURRENDER_CHARGE_PERIOD INT, OWNER_DATE_OF_BIRTH DATE,
+        POLICY_OUT_OF_SURRENDER_DATE DATE, IG_EFF DOUBLE, RG DOUBLE, NG2 DOUBLE, NG2_BAND DOUBLE, OUT_OF_SURRENDER_ACCOUNT_VALUE DOUBLE,
+        CMP_SHORT_NAME VARCHAR, Q_NQ_IND VARCHAR, INITIAL_ROW_NULL_CODE INT, DIST_CH VARCHAR, PROD_DESC_SHORT VARCHAR, NM2_MATCH_LEVEL INT,
+        NM2_BAND_LEVEL INT, LAPSE_90 INT, EXCHANGE_90 INT, CASH_90 INT, DEATH_90 INT, ANNUIT_90 INT, cohort_test VARCHAR)""")
     rows = [(1, 0, 5, "1940-06-15", "2022-03-01"), (1, 0, 5, "1942-03-02", "2022-03-01"), (1, 0, 5, None, "2022-08-09"),
             (1, 0, 10, "1950-01-01", "2022-03-01"), (0, 0, 5, "1950-01-01", "2022-03-01"), (1, 1, 5, "1950-01-01", "2020-03-01"),
             (1, 0, None, "1950-01-01", "2022-03-01"), (1, 0, 10, "1950-01-01", "2023-01-05")]
     for r in rows:
-        con.execute("INSERT INTO t4 VALUES (?, ?, ?, ?, ?, 1, 2, 3, 4, 'c', 'Q', 0, 'd', 'p', 1, 1, 0, 1, 0, 0)", list(r))
-    swap = lambda s: s.replace("SSDB_PROD.LR_STRATEGY.nl_scratch_v4", "t4")
+        con.execute("INSERT INTO t5 VALUES (?, ?, ?, ?, ?, 1, 2, 3, 3.5, 4, 'c', 'Q', 0, 'd', 'p', 1, 1, 1, 0, 1, 0, 0, 'coh')", list(r))
+    # exact ages on the OOS date 2022-03-01 (IG_EFF carries the age): the band edges 60, 65, 70, 75, 80
+    ages = {59: "1_lt_60", 60: "2_60_to_64", 64: "2_60_to_64", 65: "3_65_to_69", 69: "3_65_to_69", 70: "4_70_to_74", 74: "4_70_to_74",
+            75: "5_75_to_79", 79: "5_75_to_79", 80: "6_80_plus", 95: "6_80_plus"}
+    for a in ages:
+        con.execute("INSERT INTO t5 VALUES (1, 0, 5, ?, '2022-03-01', ?, 2, 3, 3.5, 4, 'c', 'Q', 0, 'd', 'p', 1, 1, 1, 0, 1, 0, 0, 'coh')", [f"{2022 - a}-03-01", float(a)])
+    con.execute("INSERT INTO t5 VALUES (1, 0, 5, '1950-03-02', '2022-03-01', 71.0, 2, 3, 3.5, 4, 'c', 'Q', 0, 'd', 'p', 1, 1, 1, 0, 1, 0, 0, 'coh')")  # birthday tomorrow: 71
+    swap = lambda s: s.replace("SSDB_PROD.LR_STRATEGY.nl_scratch_v5", "t5")
     got = con.execute(swap(fit_e.SQL_DATA)).fetchdf()
-    assert len(got) == 3  # in force, OOS from 2021, term not 10 and not null
-    assert sorted(got["AGE80"].fillna(-1).tolist()) == [-1, 0, 1]
-    assert set(got["OOS_QUARTER"]) == {"2022Q1", "2022Q3"} and set(got["OOS_MONTH"]) == {"202203", "202208"}
-    assert not any("KEY" in c.upper() or "POLICY_NUMBER" in c.upper() for c in got.columns)
+    assert len(got) == 3 + len(ages) + 1  # in force, OOS from 2021, term not 10 and not null
+    assert sorted(got["AGEBAND"][got["IG_EFF"] == 1]) == ["5_75_to_79", "6_80_plus", "missing"], "dates of birth 1940-06-15 (81), 1942-03-02 (79), none"
+    assert dict(zip(got["IG_EFF"][got["IG_EFF"] > 1], got["AGEBAND"][got["IG_EFF"] > 1])) == {**{float(a): b for a, b in ages.items()}, 71.0: "4_70_to_74"}
+    assert set(got["OOS_QUARTER"]) == {"2022Q1", "2022Q3"} and set(got["OOS_MONTH"]) == {"202203", "202208"} and set(got["COHORT"]) == {"coh"}
+    assert {"NG2", "NG2_BAND", "NM2_MATCH_LEVEL", "NM2_BAND_LEVEL"} <= set(got.columns) and "AGE_Y" not in got.columns
+    assert not any("KEY" in c.upper() or "POLICY_NUMBER" in c.upper() or c == "AGE80" for c in got.columns)
     assert con.execute(swap(fit_e.SQL_TERM10)).fetchone() == (2, 2)
+
+
+def test_cluster_cov_equals_statsmodels_cluster_fit():
+    import statsmodels.api as sm
+    rng = np.random.default_rng(3)
+    n = 3000
+    X = np.column_stack([np.ones(n), rng.normal(size=n), rng.normal(size=n)])
+    y = (rng.random(n) < 1 / (1 + np.exp(-(X @ [-1, 0.5, -0.3])))).astype(float)
+    for g in (rng.integers(0, 24, n), rng.integers(0, 300, n)):
+        res = sm.GLM(y, X, family=sm.families.Binomial()).fit(maxiter=100, cov_type="cluster", cov_kwds={"groups": g})
+        assert np.allclose(fit_e.cluster_cov(X, y, res.params, g), res.cov_params(), rtol=1e-6, atol=1e-12)
+    try:
+        fit_e.cluster_cov(X, y, res.params, np.zeros(n, dtype=int))
+        raise AssertionError("one cluster must raise")
+    except ValueError:
+        pass
+
+
+def test_cohort_clustered_columns_and_cluster_counts():
+    raw, _, df, (coef, met, _) = fitted()
+    d = df.dropna(subset=["LAPSE_90", "OOS_MONTH", "COHORT"])
+    assert val(met, "E1", "fit", "", "clusters_oos_month") == str(d["OOS_MONTH"].nunique()) == "12"
+    assert val(met, "E1", "fit", "", "clusters_cohort") == str(d["COHORT"].nunique()) == "151", "150 cohorts and the null one ('missing')"
+    for k in ("IG_EFF", "RG", "LOG_AV", "const"):
+        item = k
+        col = fit_e.SRC.get(k, "(intercept)" if k == "const" else k)
+        est, se, sec = (float(val(coef, "E1", item, col, m)) for m in ("estimate", "se", "se_cohort"))
+        z, p = float(val(coef, "E1", item, col, "z_cohort")), float(val(coef, "E1", item, col, "p_cohort"))
+        assert sec > 0 and abs(z - est / sec) < 1e-3 * max(1, abs(z)) and 0 <= p <= 1, k
+        assert abs(sec - se) < 5 * se, "same order of size as the OOS-month clustered se"
+    ame = {r[3]: float(r[4]) for r in met if r[0] == "E1" and r[1] == "ame_x100" and r[2] == "RG"}
+    assert set(ame) == {"estimate", "se", "se_cohort"} and ame["se_cohort"] > 0
+    assert all(val(met, m, "fit", "", "status") == "ok" for m in fit_e.MODELS)
+    assert not [r for r in met if r[3] == "cohort_se_error"]
+
+
+def test_cohort_columns_follow_the_disclosure_rule():
+    _, _, _, (coef, _, _) = fitted()
+    small = [r for r in coef if r[0] == "E1" and r[1] == "CMP_SHORT_NAME=C3"]
+    assert [r[3] for r in small] == ["n"], "a level under 10 units: n only, no se_cohort either"
+    prod = {r[1] for r in coef if r[0] == "E1" and r[1].startswith("PRODUCT=")}
+    assert prod and all({r[3] for r in coef if r[0] == "E1" and r[1] == k} >= {"se", "se_cohort", "z_cohort", "p_cohort"} for k in prod)
+
+
+def test_one_cohort_records_the_failure_and_keeps_the_primary_results():
+    raw, _ = sim(3000, seed=2)
+    raw["COHORT"] = "same"
+    coef, met, _ = fit_e.fit_all(fit_e.prepare(raw), {"E1": fit_e.E1})
+    assert val(met, "E1", "fit", "", "status") == "ok" and "fewer than two clusters" in val(met, "E1", "fit", "", "cohort_se_error")
+    assert not [r for r in coef if r[3] in ("se_cohort", "z_cohort", "p_cohort")] and val(coef, "E1", "RG", "RG", "se")
+    assert val(met, "E1", "fit", "", "clusters_cohort") == "1" and not [r for r in met if r[3] == "se_cohort"]
+
+
+def test_ageband_reference_is_70_to_74_and_missing_is_a_level():
+    _, _, _, (coef, _, _) = fitted()
+    lv = {r[1] for r in coef if r[0] == "E1" and r[1].startswith("AGEBAND=")}
+    assert lv == {f"AGEBAND={a}" for a in AGEBANDS if a != "4_70_to_74"}, lv
+    assert {r[2] for r in coef if r[0] == "E1" and r[1].startswith("AGEBAND=")} == {"OWNER_DATE_OF_BIRTH|POLICY_OUT_OF_SURRENDER_DATE"}
 
 
 def test_null_rows_are_dropped_per_model():
     raw, _ = sim(3000, seed=11)
     raw.loc[:49, "OUT_OF_SURRENDER_ACCOUNT_VALUE"] = np.nan
-    raw.loc[40:59, "AGE80"] = np.nan
+    raw.loc[40:59, "PROD_DESC_SHORT"] = None
     _, met, _ = fit_e.fit_all(fit_e.prepare(raw), {"E1": fit_e.E1, "E2": fit_e.MODELS["E2"]})
     assert val(met, "E1", "fit", "", "dropped") == "60" and val(met, "E1", "fit", "", "n") == "2940"  # rows 0-59 have a null in E1
-    assert val(met, "E2", "fit", "", "dropped") == "20"  # E2 has no LOG_AV: only the AGE80 nulls
+    assert val(met, "E2", "fit", "", "dropped") == "20"  # E2 has no LOG_AV: only the PRODUCT nulls

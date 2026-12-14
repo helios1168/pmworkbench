@@ -1,13 +1,19 @@
-"""Fit the E1 .. E9 logistic models on SSDB_PROD.LR_STRATEGY.nl_scratch_v4 and write one zip of aggregates.
+"""Fit the E1 .. E10 logistic models on SSDB_PROD.LR_STRATEGY.nl_scratch_v5 and write one zip of aggregates.
+OOS = out of surrender (POLICY_OUT_OF_SURRENDER_DATE), the date the surrender charge period ends.
 
     .\\.venv\\Scripts\\python.exe tools\\fit_e.py
 
 Login is run_sql.py's (the credentials JSON named in data/safe/credentials_path.txt, else [default]). One data pull (no key
-column), then every model is fitted here with statsmodels GLM Binomial (logit link), standard errors clustered by OOS month. Writes
-data/safe/fit_e_<yyyymmdd_HHMM>.zip and prints its absolute path:
-  coefficients.csv  every coefficient, fixed-effect levels included: estimate, se, z, p, ci_low, ci_high, n
-  metrics.csv       per model: status, n, events, dropped, excluded, llf, null llf, McFadden R2, AIC, AME x 100 and its SE
-  calibration.csv   E1, E8, E9: mean predicted vs actual by 0.50 bucket of RG and of NG
+column), then every model is fitted here with statsmodels GLM Binomial (logit link). The primary standard errors are clustered by OOS
+month; as a check the covariance is also computed clustered by cohort_test (sql/11_master_v3.sql; a null cohort_test is one cluster,
+'missing'): the same estimates, the sandwich computed directly with statsmodels' small-sample factor G/(G-1) * (n-1)/(n-k).
+E8 and E9 use NG2 (sql/17_master_v5.sql, issue-rate new money) on the units with NM2_MATCH_LEVEL 1 or 2; E10 is E9 with NG2_BAND on the
+units with an NM2_BAND_LEVEL. AGEBAND (age at the OOS date: 1_lt_60, 2_60_to_64, 3_65_to_69, 4_70_to_74 = reference, 5_75_to_79,
+6_80_plus, missing = no date of birth) replaces the 80-plus flag. Writes data/safe/fit_e_<yyyymmdd_HHMM>.zip and prints its absolute path:
+  coefficients.csv  every coefficient, fixed-effect levels included: estimate, se, z, p, ci_low, ci_high, n, and se_cohort, z_cohort, p_cohort
+  metrics.csv       per model: status, n, events, dropped, excluded, clusters_oos_month, clusters_cohort, llf, null llf, McFadden R2, AIC,
+                    AME x 100 and its SE (se: OOS-month clustering, se_cohort: cohort clustering)
+  calibration.csv   E1, E8, E9, E10: mean predicted vs actual by 0.50 bucket of RG and of NG2 (E10 also of NG2_BAND)
   manifest.csv      script version, run time, package versions
 All four use the long layout SECTION, ITEM, COLUMN_NAME, METRIC, VALUE (text). DISCLOSURE RULE: a categorical level or a
 calibration cell with fewer than MIN_N (10) units returns its n only. No row-level value is written.
@@ -32,6 +38,7 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 from scipy.linalg import solve_triangular
+from scipy.stats import norm
 from statsmodels.tools.sm_exceptions import PerfectSeparationError, PerfectSeparationWarning
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,25 +52,31 @@ AGE_EXPR = """DATEDIFF('year', OWNER_DATE_OF_BIRTH, POLICY_OUT_OF_SURRENDER_DATE
             - CASE WHEN MONTH(POLICY_OUT_OF_SURRENDER_DATE) * 100 + DAY(POLICY_OUT_OF_SURRENDER_DATE) < MONTH(OWNER_DATE_OF_BIRTH) * 100 + DAY(OWNER_DATE_OF_BIRTH) THEN 1 ELSE 0 END"""
 WHERE = "WHERE IN_FORCE_AT_OOS = 1 AND OOS_BEFORE_2021 = 0"
 SQL_DATA = f"""SELECT
-    IG_EFF, RG, NG, OUT_OF_SURRENDER_ACCOUNT_VALUE, SURRENDER_CHARGE_PERIOD, CMP_SHORT_NAME, Q_NQ_IND, INITIAL_ROW_NULL_CODE
-    , DIST_CH, PROD_DESC_SHORT, NM_MATCH_LEVEL, LAPSE_90, EXCHANGE_90, CASH_90, DEATH_90, ANNUIT_90
-    , CASE WHEN OWNER_DATE_OF_BIRTH IS NULL THEN NULL WHEN {AGE_EXPR} >= 80 THEN 1 ELSE 0 END AS AGE80
+    IG_EFF, RG, NG2, NG2_BAND, OUT_OF_SURRENDER_ACCOUNT_VALUE, SURRENDER_CHARGE_PERIOD, CMP_SHORT_NAME, Q_NQ_IND, INITIAL_ROW_NULL_CODE
+    , DIST_CH, PROD_DESC_SHORT, NM2_MATCH_LEVEL, NM2_BAND_LEVEL, LAPSE_90, EXCHANGE_90, CASH_90, DEATH_90, ANNUIT_90
+    , CASE WHEN AGE_Y IS NULL THEN 'missing' WHEN AGE_Y < 60 THEN '1_lt_60' WHEN AGE_Y < 65 THEN '2_60_to_64' WHEN AGE_Y < 70 THEN '3_65_to_69'
+        WHEN AGE_Y < 75 THEN '4_70_to_74' WHEN AGE_Y < 80 THEN '5_75_to_79' ELSE '6_80_plus' END AS AGEBAND
     , CAST(YEAR(POLICY_OUT_OF_SURRENDER_DATE) AS VARCHAR) || 'Q' || CAST(QUARTER(POLICY_OUT_OF_SURRENDER_DATE) AS VARCHAR) AS OOS_QUARTER
     , CAST(YEAR(POLICY_OUT_OF_SURRENDER_DATE) * 100 + MONTH(POLICY_OUT_OF_SURRENDER_DATE) AS VARCHAR) AS OOS_MONTH
-FROM SSDB_PROD.LR_STRATEGY.nl_scratch_v4
-{WHERE} AND SURRENDER_CHARGE_PERIOD <> 10"""
+    , cohort_test AS COHORT
+FROM (
+    SELECT *, CASE WHEN OWNER_DATE_OF_BIRTH IS NULL THEN NULL ELSE {AGE_EXPR} END AS AGE_Y
+    FROM SSDB_PROD.LR_STRATEGY.nl_scratch_v5
+    {WHERE} AND SURRENDER_CHARGE_PERIOD <> 10
+) T"""
 SQL_TERM10 = f"""SELECT COUNT(*) AS N, SUM(LAPSE_90) AS NL
-FROM SSDB_PROD.LR_STRATEGY.nl_scratch_v4
+FROM SSDB_PROD.LR_STRATEGY.nl_scratch_v5
 {WHERE} AND SURRENDER_CHARGE_PERIOD = 10"""
 
 # frame column -> the database column(s) it comes from, for the COLUMN_NAME of the output
 SRC = {"LOG_AV": "OUT_OF_SURRENDER_ACCOUNT_VALUE", "AVBAND": "OUT_OF_SURRENDER_ACCOUNT_VALUE", "TERM": "SURRENDER_CHARGE_PERIOD",
        "CHANNEL": "DIST_CH", "PRODUCT": "PROD_DESC_SHORT", "OOS_QUARTER": "POLICY_OUT_OF_SURRENDER_DATE",
-       "AGE80": "OWNER_DATE_OF_BIRTH|POLICY_OUT_OF_SURRENDER_DATE"}
-REF = {"AGE80": "0", "INITIAL_ROW_NULL_CODE": "0"}  # reference level when present; else the most frequent level
-NUMERIC = ["IG_EFF", "RG", "NG", "OUT_OF_SURRENDER_ACCOUNT_VALUE", "SURRENDER_CHARGE_PERIOD", "NM_MATCH_LEVEL", "LAPSE_90", "EXCHANGE_90",
-           "CASH_90", "DEATH_90", "ANNUIT_90", "AGE80", "INITIAL_ROW_NULL_CODE"]
-CAT = ["TERM", "CMP_SHORT_NAME", "Q_NQ_IND", "AGE80", "INITIAL_ROW_NULL_CODE", "CHANNEL", "PRODUCT", "OOS_QUARTER"]
+       "AGEBAND": "OWNER_DATE_OF_BIRTH|POLICY_OUT_OF_SURRENDER_DATE"}
+RATES = ("IG_EFF", "RG", "NG2", "NG2_BAND")  # the rate variables: their dummies / linear terms must survive the absorbed-column check
+REF = {"AGEBAND": "4_70_to_74", "INITIAL_ROW_NULL_CODE": "0"}  # reference level when present; else the most frequent level
+NUMERIC = ["IG_EFF", "RG", "NG2", "NG2_BAND", "OUT_OF_SURRENDER_ACCOUNT_VALUE", "SURRENDER_CHARGE_PERIOD", "NM2_MATCH_LEVEL", "NM2_BAND_LEVEL",
+           "LAPSE_90", "EXCHANGE_90", "CASH_90", "DEATH_90", "ANNUIT_90", "INITIAL_ROW_NULL_CODE"]
+CAT = ["TERM", "CMP_SHORT_NAME", "Q_NQ_IND", "AGEBAND", "INITIAL_ROW_NULL_CODE", "CHANNEL", "PRODUCT", "OOS_QUARTER"]
 
 
 def _spec(**kw):
@@ -80,8 +93,9 @@ MODELS = {
     "E5c": _spec(y="CASH_90"),
     "E6": _spec(lin=["LOG_AV"], bucket=["IG_EFF", "RG"]),
     "E7": _spec(rows=lambda d: ~((d["DEATH_90"] == 1) | (d["ANNUIT_90"] == 1))),
-    "E8": _spec(lin=["IG_EFF", "NG", "LOG_AV"], rows=lambda d: d["NM_MATCH_LEVEL"].isin([1, 2]), calib=True),
-    "E9": _spec(lin=["IG_EFF", "RG", "NG", "LOG_AV"], rows=lambda d: d["NM_MATCH_LEVEL"].isin([1, 2]), calib=True),
+    "E8": _spec(lin=["IG_EFF", "NG2", "LOG_AV"], rows=lambda d: d["NM2_MATCH_LEVEL"].isin([1, 2]), calib=True),
+    "E9": _spec(lin=["IG_EFF", "RG", "NG2", "LOG_AV"], rows=lambda d: d["NM2_MATCH_LEVEL"].isin([1, 2]), calib=True),
+    "E10": _spec(lin=["IG_EFF", "RG", "NG2_BAND", "LOG_AV"], rows=lambda d: d["NM2_BAND_LEVEL"].notna(), calib=True),
 }
 
 
@@ -101,8 +115,9 @@ def prepare(raw):
     df = raw.copy()
     for c in NUMERIC:
         df[c] = pd.to_numeric(df[c])  # Decimal and None from the connector
-    for c in ("AGE80", "INITIAL_ROW_NULL_CODE"):
-        df[c] = df[c].astype("Int64").astype("string")
+    df["INITIAL_ROW_NULL_CODE"] = df["INITIAL_ROW_NULL_CODE"].astype("Int64").astype("string")
+    df["AGEBAND"] = df["AGEBAND"].astype("string")
+    df["COHORT"] = df["COHORT"].astype("string").fillna("missing")  # cluster labels for the check; never written
     with np.errstate(invalid="ignore", divide="ignore"):
         df["LOG_AV"] = np.log1p(df["OUT_OF_SURRENDER_ACCOUNT_VALUE"])  # below -1 is nan: counted as null
     df.loc[~np.isfinite(df["LOG_AV"]), "LOG_AV"] = np.nan
@@ -152,8 +167,8 @@ def design(d, spec, shift=None):
 
 
 def is_rate(k, spec):
-    """A rate variable of the model: IG_EFF, RG or NG as a linear term, or a dummy of the bucketed one."""
-    return k in spec["lin"] and k in ("IG_EFF", "RG", "NG") or k.split("=")[0] in [v + "_B" for v in spec["bucket"]]
+    """A rate variable of the model: IG_EFF, RG, NG2 or NG2_BAND as a linear term, or a dummy of the bucketed one."""
+    return k in spec["lin"] and k in RATES or k.split("=")[0] in [v + "_B" for v in spec["bucket"]]
 
 
 def independent_columns(X, names, spec, tol=1e-8):
@@ -192,6 +207,19 @@ def bucket(x):
     return (np.floor(np.round(x, 4) / 0.5) * 0.5).map(lambda v: f"{v:.2f}")
 
 
+def cluster_cov(X, y, b, groups):
+    """Cluster-robust covariance of the logit estimates b: (X'WX)^-1 (sum over clusters of s_g s_g') (X'WX)^-1, s_g = sum of x_i (y_i - p_i)
+    over the cluster, times statsmodels' factor G/(G-1) * (n-1)/(n-k); equals GLM.fit(cov_type='cluster') for the same groups."""
+    n, k = X.shape
+    G = int(groups.max()) + 1
+    if G < 2:
+        raise ValueError("fewer than two clusters")
+    p = 1 / (1 + np.exp(-(X @ b)))
+    A = np.linalg.inv(X.T @ (X * (p * (1 - p))[:, None]))
+    sg = pd.DataFrame(X * (y - p)[:, None]).groupby(groups).sum().to_numpy()
+    return A @ (sg.T @ sg) @ A * (G / (G - 1)) * ((n - 1) / (n - k))
+
+
 def clean(e):
     return " ".join(str(e).split())[:300]
 
@@ -202,7 +230,7 @@ def fit_one(df, name, spec):
     add = lambda item, col, metric, value: m.append((name, item, col, metric, str(value)))
     d = df if spec["rows"] is None else df[spec["rows"](df)]
     excluded = len(df) - len(d)
-    need = [spec["y"], "OOS_MONTH"] + spec["lin"] + spec["cat"] + spec["bucket"] + [v for p in spec["inter"] for v in p]
+    need = [spec["y"], "OOS_MONTH", "COHORT"] + spec["lin"] + spec["cat"] + spec["bucket"] + [v for p in spec["inter"] for v in p]
     d = d.dropna(subset=need).copy()
     add("fit", "", "n", len(d)), add("fit", "", "dropped", len(df) - excluded - len(d)), add("fit", "", "excluded", excluded)
     y = d[spec["y"]].to_numpy(float)
@@ -220,7 +248,7 @@ def fit_one(df, name, spec):
             add("fit", "", "status", "rate_absorbed"), add("fit", "", "error", "rate variable(s) in the span of earlier columns: " + ", ".join(lost))
             return coef, m, calib
         X, names = X[:, keep], [names[i] for i in keep]
-        groups = pd.factorize(d["OOS_MONTH"])[0]
+        groups, groups_coh = pd.factorize(d["OOS_MONTH"])[0], pd.factorize(d["COHORT"])[0]
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             res = sm.GLM(y, X, family=sm.families.Binomial()).fit(maxiter=100, cov_type="cluster", cov_kwds={"groups": groups})  # IRLS: same estimates as Logit, converges where Newton stalled
@@ -240,6 +268,15 @@ def fit_one(df, name, spec):
         return coef, m, calib
     b, cov = res.params, res.cov_params()
     ci = res.conf_int()
+    try:
+        cov_c = cluster_cov(X, y, b, groups_coh)
+        se_c = np.sqrt(np.diag(cov_c))
+        z_c = b / se_c
+        p_c = 2 * norm.sf(np.abs(z_c))
+    except (ValueError, np.linalg.LinAlgError) as e:  # the check is lost, the primary results stay
+        cov_c = None
+        add("fit", "", "cohort_se_error", clean(e))
+    add("fit", "", "clusters_oos_month", int(groups.max()) + 1), add("fit", "", "clusters_cohort", int(groups_coh.max()) + 1)
     for k in absorbed:
         col, n = meta[k]
         coef.append((name, k, col, "n", str(len(d) if n is None else n))), coef.append((name, k, col, "status", "absorbed"))
@@ -250,6 +287,9 @@ def fit_one(df, name, spec):
         if n is None or n >= MIN_N:
             for metric, v in (("estimate", b[i]), ("se", res.bse[i]), ("z", res.tvalues[i]), ("p", res.pvalues[i]), ("ci_low", ci[i, 0]), ("ci_high", ci[i, 1])):
                 c(metric, fmt(v))
+            if cov_c is not None:
+                for metric, v in (("se_cohort", se_c[i]), ("z_cohort", z_c[i]), ("p_cohort", p_c[i])):
+                    c(metric, fmt(v))
     add("fit", "", "status", "ok")
     llnull = res.llnull
     add("fit", "", "log_likelihood", fmt(res.llf)), add("fit", "", "null_log_likelihood", fmt(llnull))
@@ -257,12 +297,15 @@ def fit_one(df, name, spec):
     if caught:
         add("fit", "", "warnings", clean("; ".join(sorted({w.category.__name__ for w in caught}))))
     for v in spec["lin"]:
-        if v in ("IG_EFF", "RG", "NG"):
-            est, se = ame(b, cov, X, design(d, spec, {v: 1.0})[0][:, keep] - X)
+        if v in RATES:
+            Z = design(d, spec, {v: 1.0})[0][:, keep] - X
+            est, se = ame(b, cov, X, Z)
             add("ame_x100", v, "estimate", fmt(100 * est)), add("ame_x100", v, "se", fmt(100 * se))
+            if cov_c is not None:
+                add("ame_x100", v, "se_cohort", fmt(100 * ame(b, cov_c, X, Z)[1]))
     if spec["calib"]:
         d["_p"] = res.predict(X)
-        for v in ("RG", "NG"):
+        for v in ("RG", "NG2") + (("NG2_BAND",) if "NG2_BAND" in spec["lin"] else ()):
             s = d[d[v].notna()]
             if len(s):
                 for lab, g in s.groupby(bucket(s[v])):
