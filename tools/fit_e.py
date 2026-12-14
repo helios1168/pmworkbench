@@ -51,10 +51,9 @@ LAYOUT = ["SECTION", "ITEM", "COLUMN_NAME", "METRIC", "VALUE"]
 AGE_EXPR = """DATEDIFF('year', OWNER_DATE_OF_BIRTH, POLICY_OUT_OF_SURRENDER_DATE)
             - CASE WHEN MONTH(POLICY_OUT_OF_SURRENDER_DATE) * 100 + DAY(POLICY_OUT_OF_SURRENDER_DATE) < MONTH(OWNER_DATE_OF_BIRTH) * 100 + DAY(OWNER_DATE_OF_BIRTH) THEN 1 ELSE 0 END"""
 WHERE = "WHERE IN_FORCE_AT_OOS = 1 AND OOS_BEFORE_2021 = 0"
-SQL_DATA = f"""SELECT
-    IG_EFF, RG, NG2, NG2_BAND, OUT_OF_SURRENDER_ACCOUNT_VALUE, SURRENDER_CHARGE_PERIOD, CMP_SHORT_NAME, Q_NQ_IND, INITIAL_ROW_NULL_CODE
-    , DIST_CH, PROD_DESC_SHORT, NM2_MATCH_LEVEL, NM2_BAND_LEVEL, LAPSE_90, EXCHANGE_90, CASH_90, DEATH_90, ANNUIT_90
-    , CASE WHEN AGE_Y IS NULL THEN 'missing' WHEN AGE_Y < 60 THEN '1_lt_60' WHEN AGE_Y < 65 THEN '2_60_to_64' WHEN AGE_Y < 70 THEN '3_65_to_69'
+SQL_COLS = """IG_EFF, RG, NG2, NG2_BAND, OUT_OF_SURRENDER_ACCOUNT_VALUE, SURRENDER_CHARGE_PERIOD, CMP_SHORT_NAME, Q_NQ_IND, INITIAL_ROW_NULL_CODE
+    , DIST_CH, PROD_DESC_SHORT, NM2_MATCH_LEVEL, NM2_BAND_LEVEL, LAPSE_90, EXCHANGE_90, CASH_90, DEATH_90, ANNUIT_90"""
+SQL_TAIL = f"""    , CASE WHEN AGE_Y IS NULL THEN 'missing' WHEN AGE_Y < 60 THEN '1_lt_60' WHEN AGE_Y < 65 THEN '2_60_to_64' WHEN AGE_Y < 70 THEN '3_65_to_69'
         WHEN AGE_Y < 75 THEN '4_70_to_74' WHEN AGE_Y < 80 THEN '5_75_to_79' ELSE '6_80_plus' END AS AGEBAND
     , CAST(YEAR(POLICY_OUT_OF_SURRENDER_DATE) AS VARCHAR) || 'Q' || CAST(QUARTER(POLICY_OUT_OF_SURRENDER_DATE) AS VARCHAR) AS OOS_QUARTER
     , CAST(YEAR(POLICY_OUT_OF_SURRENDER_DATE) * 100 + MONTH(POLICY_OUT_OF_SURRENDER_DATE) AS VARCHAR) AS OOS_MONTH
@@ -64,6 +63,7 @@ FROM (
     FROM SSDB_PROD.LR_STRATEGY.nl_scratch_v5
     {WHERE} AND SURRENDER_CHARGE_PERIOD <> 10
 ) T"""
+SQL_DATA = f"SELECT\n    {SQL_COLS}\n{SQL_TAIL}"
 SQL_TERM10 = f"""SELECT COUNT(*) AS N, SUM(LAPSE_90) AS NL
 FROM SSDB_PROD.LR_STRATEGY.nl_scratch_v5
 {WHERE} AND SURRENDER_CHARGE_PERIOD = 10"""
@@ -71,8 +71,9 @@ FROM SSDB_PROD.LR_STRATEGY.nl_scratch_v5
 # frame column -> the database column(s) it comes from, for the COLUMN_NAME of the output
 SRC = {"LOG_AV": "OUT_OF_SURRENDER_ACCOUNT_VALUE", "AVBAND": "OUT_OF_SURRENDER_ACCOUNT_VALUE", "TERM": "SURRENDER_CHARGE_PERIOD",
        "CHANNEL": "DIST_CH", "PRODUCT": "PROD_DESC_SHORT", "OOS_QUARTER": "POLICY_OUT_OF_SURRENDER_DATE",
-       "AGEBAND": "OWNER_DATE_OF_BIRTH|POLICY_OUT_OF_SURRENDER_DATE"}
-RATES = ("IG_EFF", "RG", "NG2", "NG2_BAND")  # the rate variables: their dummies / linear terms must survive the absorbed-column check
+       "AGEBAND": "OWNER_DATE_OF_BIRTH|POLICY_OUT_OF_SURRENDER_DATE",
+       "NMS_BAND": "NM2_BAND_RATE|TSY_1Y_AT_OOS", "DROP": "POLICY_RENEWAL_CREDITING_RATE|POLICY_INITIAL_CREDITING_RATE"}
+RATES = ("IG_EFF", "RG", "NG2", "NG2_BAND", "NMS_BAND", "DROP")  # the rate variables: their dummies / linear terms must survive the absorbed-column check
 REF = {"AGEBAND": "4_70_to_74", "INITIAL_ROW_NULL_CODE": "0"}  # reference level when present; else the most frequent level
 NUMERIC = ["IG_EFF", "RG", "NG2", "NG2_BAND", "OUT_OF_SURRENDER_ACCOUNT_VALUE", "SURRENDER_CHARGE_PERIOD", "NM2_MATCH_LEVEL", "NM2_BAND_LEVEL",
            "LAPSE_90", "EXCHANGE_90", "CASH_90", "DEATH_90", "ANNUIT_90", "INITIAL_ROW_NULL_CODE"]
@@ -194,12 +195,12 @@ def independent_columns(X, names, spec, tol=1e-8):
     return keep, [names[i] for i in range(len(names)) if i not in set(keep)]
 
 
-def ame(b, cov, X, Z):
-    """Average marginal effect of a linear variable and its delta-method SE: Z = X(variable + 1) - X."""
+def ame(b, cov, X, Z, wt=None):
+    """Average marginal effect of a linear variable and its delta-method SE: Z = X(variable + 1) - X. wt = weights of the average (None: equal)."""
     p = 1 / (1 + np.exp(-(X @ b)))
     w, zb = p * (1 - p), Z @ b
-    g = ((w * (1 - 2 * p) * zb)[:, None] * X + w[:, None] * Z).mean(0)
-    return float((w * zb).mean()), float(np.sqrt(g @ cov @ g))
+    g = np.average((w * (1 - 2 * p) * zb)[:, None] * X + w[:, None] * Z, axis=0, weights=wt)
+    return float(np.average(w * zb, weights=wt)), float(np.sqrt(g @ cov @ g))
 
 
 def bucket(x):
@@ -207,16 +208,18 @@ def bucket(x):
     return (np.floor(np.round(x, 4) / 0.5) * 0.5).map(lambda v: f"{v:.2f}")
 
 
-def cluster_cov(X, y, b, groups):
+def cluster_cov(X, y, b, groups, wt=None):
     """Cluster-robust covariance of the logit estimates b: (X'WX)^-1 (sum over clusters of s_g s_g') (X'WX)^-1, s_g = sum of x_i (y_i - p_i)
-    over the cluster, times statsmodels' factor G/(G-1) * (n-1)/(n-k); equals GLM.fit(cov_type='cluster') for the same groups."""
+    over the cluster, times statsmodels' factor G/(G-1) * (n-1)/(n-k); equals GLM.fit(cov_type='cluster') for the same groups.
+    wt = variance weights (GLM var_weights): they multiply each unit's information and score."""
     n, k = X.shape
     G = int(groups.max()) + 1
     if G < 2:
         raise ValueError("fewer than two clusters")
     p = 1 / (1 + np.exp(-(X @ b)))
-    A = np.linalg.inv(X.T @ (X * (p * (1 - p))[:, None]))
-    sg = pd.DataFrame(X * (y - p)[:, None]).groupby(groups).sum().to_numpy()
+    wt = np.ones(n) if wt is None else wt
+    A = np.linalg.inv(X.T @ (X * (wt * p * (1 - p))[:, None]))
+    sg = pd.DataFrame(X * (wt * (y - p))[:, None]).groupby(groups).sum().to_numpy()
     return A @ (sg.T @ sg) @ A * (G / (G - 1)) * ((n - 1) / (n - k))
 
 
@@ -224,8 +227,9 @@ def clean(e):
     return " ".join(str(e).split())[:300]
 
 
-def fit_one(df, name, spec):
-    """(coefficient rows, metric rows, calibration rows) of one model; a failed fit is a status row, never an exception."""
+def fit_one(df, name, spec, store=None):
+    """(coefficient rows, metric rows, calibration rows) of one model; a failed fit is a status row, never an exception.
+    spec["weighted"] = True: variance weights AV / mean(AV). store (a dict), if given, gets store[name] = the fit's arrays (in memory only)."""
     m, coef, calib = [], [], []
     add = lambda item, col, metric, value: m.append((name, item, col, metric, str(value)))
     d = df if spec["rows"] is None else df[spec["rows"](df)]
@@ -234,6 +238,8 @@ def fit_one(df, name, spec):
     d = d.dropna(subset=need).copy()
     add("fit", "", "n", len(d)), add("fit", "", "dropped", len(df) - excluded - len(d)), add("fit", "", "excluded", excluded)
     y = d[spec["y"]].to_numpy(float)
+    av = d["OUT_OF_SURRENDER_ACCOUNT_VALUE"]
+    wt = (av / av.mean()).to_numpy(float) if spec.get("weighted") else None
     add("fit", spec["y"], "events", int(y.sum()))
     for v in spec["bucket"]:
         d[v + "_B"] = bucket(d[v])
@@ -251,7 +257,7 @@ def fit_one(df, name, spec):
         groups, groups_coh = pd.factorize(d["OOS_MONTH"])[0], pd.factorize(d["COHORT"])[0]
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            res = sm.GLM(y, X, family=sm.families.Binomial()).fit(maxiter=100, cov_type="cluster", cov_kwds={"groups": groups})  # IRLS: same estimates as Logit, converges where Newton stalled
+            res = sm.GLM(y, X, family=sm.families.Binomial(), var_weights=wt).fit(maxiter=100, cov_type="cluster", cov_kwds={"groups": groups})  # IRLS: same estimates as Logit, converges where Newton stalled
         if any(issubclass(w.category, PerfectSeparationWarning) for w in caught):  # GLM warns where Logit raises
             raise PerfectSeparationError("perfect separation detected: estimates are not finite")
         if not res.converged:
@@ -269,7 +275,7 @@ def fit_one(df, name, spec):
     b, cov = res.params, res.cov_params()
     ci = res.conf_int()
     try:
-        cov_c = cluster_cov(X, y, b, groups_coh)
+        cov_c = cluster_cov(X, y, b, groups_coh, wt)
         se_c = np.sqrt(np.diag(cov_c))
         z_c = b / se_c
         p_c = 2 * norm.sf(np.abs(z_c))
@@ -291,6 +297,8 @@ def fit_one(df, name, spec):
                 for metric, v in (("se_cohort", se_c[i]), ("z_cohort", z_c[i]), ("p_cohort", p_c[i])):
                     c(metric, fmt(v))
     add("fit", "", "status", "ok")
+    if store is not None:
+        store[name] = dict(b=np.asarray(b), cov=np.asarray(cov), cov_c=cov_c, X=X, names=names, keep=keep, d=d, spec=spec)
     llnull = res.llnull
     add("fit", "", "log_likelihood", fmt(res.llf)), add("fit", "", "null_log_likelihood", fmt(llnull))
     add("fit", "", "pseudo_r2_mcfadden", fmt(1 - res.llf / llnull)), add("fit", "", "aic", fmt(2 * X.shape[1] - 2 * res.llf))
@@ -299,10 +307,10 @@ def fit_one(df, name, spec):
     for v in spec["lin"]:
         if v in RATES:
             Z = design(d, spec, {v: 1.0})[0][:, keep] - X
-            est, se = ame(b, cov, X, Z)
+            est, se = ame(b, cov, X, Z, wt)
             add("ame_x100", v, "estimate", fmt(100 * est)), add("ame_x100", v, "se", fmt(100 * se))
             if cov_c is not None:
-                add("ame_x100", v, "se_cohort", fmt(100 * ame(b, cov_c, X, Z)[1]))
+                add("ame_x100", v, "se_cohort", fmt(100 * ame(b, cov_c, X, Z, wt)[1]))
     if spec["calib"]:
         d["_p"] = res.predict(X)
         for v in ("RG", "NG2") + (("NG2_BAND",) if "NG2_BAND" in spec["lin"] else ()):
