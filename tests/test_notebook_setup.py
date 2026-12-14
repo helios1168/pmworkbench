@@ -154,10 +154,12 @@ def test_notebook_setup_bad_source_fails_loudly():
 
 
 class FakeConn:
-    def __init__(self, fail_on=None):
-        self.calls, self.closed, self.fail_on = [], False, fail_on
+    def __init__(self, fail_on=None, cursor_fails=False):
+        self.calls, self.closed, self.fail_on, self.cursor_fails = [], False, fail_on, cursor_fails
 
     def cursor(self):
+        if self.cursor_fails:
+            raise RuntimeError(f"no cursor {SECRET}")
         return FakeCur(self)
 
     def close(self):
@@ -223,13 +225,17 @@ def test_notebook_setup_live_pull_errors_sanitized_and_connection_closed():
             else:
                 raise AssertionError("no error")
         assert conn.closed
-    for exc in (RuntimeError(f"bad {SECRET}"), SystemExit("credentials file 'p' cannot be read")):
+    conn = FakeConn(cursor_fails=True)  # cursor creation fails: same sanitized handler, nothing to close but the connection
+    with _stub_f5(f"POL.ORIG_WRITING_CBD_NAME NOT IN ('{DUMMY}')"):
+        msg = _raises(RuntimeError, N.live_pull, H, F, login=lambda **kw: conn)
+    assert SECRET not in msg and msg == "live pull of hist_raw failed: RuntimeError" and conn.closed and conn.calls == []
+    for exc in (RuntimeError(f"bad {SECRET}"), SystemExit(f"credentials file {SECRET} cannot be read")):
         def login(**kw):
             raise exc
 
         with _stub_f5(f"POL.ORIG_WRITING_CBD_NAME NOT IN ('{DUMMY}')"):
             msg = _raises(RuntimeError, N.live_pull, H, F, login=login)
-        assert SECRET not in msg and msg.startswith("live login failed")
+        assert SECRET not in msg and msg == f"live login failed: {type(exc).__name__}"
 
 
 def test_notebook_setup_copy_finds_helper_from_kernel_venv_only():

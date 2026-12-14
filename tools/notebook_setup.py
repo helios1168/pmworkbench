@@ -225,22 +225,22 @@ def live_pull(hist_sql, fc_sql, login=None):
     jobs[1] = (fc_sql, "fc_raw", (writer_value(),))  # before any connection
     try:
         conn = (login or _default_login())(paramstyle="qmark")
-    except SystemExit as e:  # run_sql.login: its message names the file, never a value
-        raise RuntimeError(f"live login failed: {e.code}") from None
-    except Exception as e:
+    except (Exception, SystemExit) as e:  # run_sql.login may sys.exit("<message naming a file>"): type only, never the message
         raise RuntimeError(f"live login failed: {_why(e)}") from None
     try:
         out = []
         for sql, label, params in jobs:
-            cur = conn.cursor()
+            cur = None
             try:
+                cur = conn.cursor()
                 cur.execute(sql, list(params)) if params else cur.execute(sql)
                 df = pd.DataFrame(cur.fetchall(), columns=[c[0] for c in cur.description])
             except Exception as e:
                 raise RuntimeError(f"live pull of {label} failed: {_why(e)}") from None
             finally:
-                with contextlib.suppress(Exception):
-                    cur.close()
+                if cur is not None:
+                    with contextlib.suppress(Exception):
+                        cur.close()
             print(f"{label}: {len(df):,} rows x {df.shape[1]} columns pulled")
             out.append(df)
         return tuple(out)
