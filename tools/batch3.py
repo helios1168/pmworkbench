@@ -32,7 +32,10 @@ value (windows' AV totals, lapsed AV totals, translation AV totals, expected ret
 n >= MIN_N in tables that pass the gate, every one through av_sum() at output time: (a) published only if the units whose account value is summed
 (all eligible units for a total, the lapsed units for a lapsed total, every unit of the cell for an expected retained value or a cost) number at least
 MIN_N, else the metric is omitted, as the n-only convention omits values; (b) rounded to the nearest 10,000,000 (a fixed absolute unit), so the
-difference of two published totals bounds one unit's value only to within +/- 10,000,000. Model outputs as in fit_e: a categorical level with fewer than
+difference of two published totals bounds one unit's value only to within +/- 10,000,000. Every AV-weighted rate (windows' av_weighted_lapse_rate,
+the translation's predicted_lapse_av_weighted and delta_lapse_av_weighted) is computed only from two published rounded sums (rounded numerator /
+rounded denominator, via av_rate), never from unit values, and is omitted if either sum is suppressed; the windows' rate also needs at least MIN_N
+non-lapsed units; C9 publishes no AV-weighted rate (it has no AV sums); the translation's AV-weighted change has no interval. Model outputs as in fit_e: a categorical level with fewer than
 MIN_N units returns its n only. C9 is the exception to one-gate-per-table: its buckets of one OOS_YEAR partition that year's units and years are
 disjoint, so it is gated per OOS_YEAR (a year with a bucket of 0 < n < MIN_N returns n only, gate row '<year>|gate'; other years publish);
 no all-years total is published in C9. NG2_BAND is clipped into open end buckets '<=-4.00' and '>=0.00' first; a null NG2_BAND is the bucket 'null' (the buckets
@@ -128,15 +131,24 @@ def av_sum(x, contributors):
     return str(int(np.floor(float(x) / AV_UNIT + 0.5)) * AV_UNIT)
 
 
+def av_rate(num, den):
+    """An AV-weighted rate, only ever from two published (rounded, text) sums: num / den, None if either is suppressed or den is 0."""
+    if num is None or den is None or int(den) == 0:
+        return None
+    return f"{int(num) / int(den):.4f}"
+
+
 def rates(g, lap, exch, cash, sums=False):
-    """Rates of a group frame g (columns lap, exch, cash; AV where known) as a metrics dict."""
+    """Rates of a group frame g (columns lap, exch, cash; AV where known) as a metrics dict. With sums=True also the two published AV sums and
+    av_weighted_lapse_rate = rounded lapsed / rounded total, omitted if either is suppressed or the non-lapsed units number under MIN_N.
+    Without sums no AV-weighted rate (its two sums would not be published)."""
     a = g[g[AV].notna()]
-    tot = float(a[AV].sum())
     out = {"lapse_rate": f"{g[lap].mean():.4f}", "exchange_rate": f"{g[exch].mean():.4f}", "cash_rate": f"{g[cash].mean():.4f}"}
-    if tot > 0:
-        out["av_weighted_lapse_rate"] = f"{(a[AV] * a[lap]).sum() / tot:.4f}"
     if sums:
-        out["av_total"], out["lapsed_av_total"] = av_sum(tot, len(a)), av_sum((a[AV] * a[lap]).sum(), int((a[lap] == 1).sum()))
+        k = int((a[lap] == 1).sum())
+        tot, lapsed = av_sum(a[AV].sum(), len(a)), av_sum((a[AV] * a[lap]).sum(), k)
+        out["av_weighted_lapse_rate"] = av_rate(lapsed, tot) if len(a) - k >= MIN_N else None
+        out["av_total"], out["lapsed_av_total"] = tot, lapsed
     return out
 
 
@@ -301,7 +313,8 @@ def heterogeneity(df, het_min=HET_MIN):
 # ---- translation --------------------------------------------------------------------------------------------------------------------------
 def translate(st, name, shifts=SHIFTS, ndraw=NDRAW, seed=SEED):
     """Table cells: baseline and, per shift (percent points, applied to RG and NG2_BAND), the change in mean predicted LAPSE_90 (count and AV
-    weighted, 95% interval from ndraw draws of b ~ N(b, V_month)), expected retained AV and the extra annual crediting cost = shift * retained AV."""
+    weighted, 95% interval from ndraw draws of b ~ N(b, V_month); no interval on the AV-weighted change), expected retained AV and the extra annual
+    crediting cost = shift * retained AV. The AV-weighted predicted lapse and its change come only from the published rounded sums (see av_rate)."""
     d, spec, X, keep, b, V = st["d"], st["spec"], st["X"], st["keep"], st["b"], st["cov"]
     lg = lambda z: 1 / (1 + np.exp(-z))
     grp = ["ALL"] + sorted(d["OOS_YEAR"].dropna().unique())
@@ -321,15 +334,17 @@ def translate(st, name, shifts=SHIFTS, ndraw=NDRAW, seed=SEED):
     cells = []
     for j, g in enumerate(grp):
         n = int(M[:, j].sum())
-        cells.append((f"{name}|{g}", "baseline", n, {"av_total": av_sum(MA[:, j].sum(), n), "predicted_lapse": fmt(Wc[:, j] @ p0),
-                                                    "predicted_lapse_av_weighted": fmt(Wa[:, j] @ p0), "retained_av": av_sum(MA[:, j] @ (1 - p0), n)}))
+        tot, ret0 = av_sum(MA[:, j].sum(), n), av_sum(MA[:, j] @ (1 - p0), n)
+        lost = lambda r: None if tot is None or r is None else str(int(tot) - int(r))  # expected lapsed AV from the two published sums
+        cells.append((f"{name}|{g}", "baseline", n, {"av_total": tot, "predicted_lapse": fmt(Wc[:, j] @ p0),
+                                                    "predicted_lapse_av_weighted": av_rate(lost(ret0), tot), "retained_av": ret0}))
         for s in shifts:
             m = {}
-            for tag, W, D, p in (("", Wc, dc, ps), ("_av_weighted", Wa, da, ps)):
-                lo, hi = np.quantile(D[s][j], [0.025, 0.975])
-                m[f"delta_lapse{tag}"], m[f"delta_lapse{tag}_ci_low"], m[f"delta_lapse{tag}_ci_high"] = fmt(W[:, j] @ (p[s] - p0)), fmt(lo), fmt(hi)
+            lo, hi = np.quantile(dc[s][j], [0.025, 0.975])
+            m["delta_lapse"], m["delta_lapse_ci_low"], m["delta_lapse_ci_high"] = fmt(Wc[:, j] @ (ps[s] - p0)), fmt(lo), fmt(hi)
             ret = MA[:, j] @ (1 - ps[s])
             m["retained_av"], m["extra_annual_cost"] = av_sum(ret, n), av_sum(s / 100 * ret, n)
+            m["delta_lapse_av_weighted"] = av_rate(None if ret0 is None or m["retained_av"] is None else str(int(ret0) - int(m["retained_av"])), tot)
             cells.append((f"{name}|{g}", f"shift_{round(s * 100)}bp", n, m))
     return cells
 

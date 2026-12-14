@@ -315,7 +315,7 @@ def test_c9_gate_is_per_year():
     y22 = [r for r in rows if r[1].startswith("2022|")]
     y23 = [r for r in rows if r[1].startswith("2023|")]
     assert {r[3] for r in y22} == {"n", "suppressed_small_cell"} and {r[4] for r in y22 if r[3] == "n"} == {"30", "3"}
-    assert {r[3] for r in y23} == {"n", "lapse_rate", "exchange_rate", "cash_rate", "av_weighted_lapse_rate"}
+    assert {r[3] for r in y23} == {"n", "lapse_rate", "exchange_rate", "cash_rate"}
     assert {r[1] for r in rows if "|" not in r[1] or r[1].endswith("gate")} == {"2022|gate"}, "one gate row, for 2022; no all-years total"
 
 
@@ -353,9 +353,11 @@ def test_av_sum_is_suppressed_below_min_n_and_rounded_to_ten_million():
     r = batch3.rates(g, "L", "X", "X", sums=True)
     assert r["lapsed_av_total"] is None and r["av_total"] == "22000000000"
     rows = batch3.table("T", [("a", "x", 11, r)])
-    assert {x[3] for x in rows} == {"n", "lapse_rate", "exchange_rate", "cash_rate", "av_weighted_lapse_rate", "av_total"}, "suppressed metric is omitted"
-    g["L"] = [1] * 10 + [0]  # ten lapses: published
-    assert batch3.rates(g, "L", "X", "X", sums=True)["lapsed_av_total"] == "20000000000"
+    assert {x[3] for x in rows} == {"n", "lapse_rate", "exchange_rate", "cash_rate", "av_total"}, "suppressed metric and the AV-weighted rate are omitted"
+    assert r["av_weighted_lapse_rate"] is None, "rate x av_total would recover the one lapser's AV"
+    g["L"] = [1] * 10 + [0]  # ten lapses: published, but one non-lapsed unit: no rate
+    r = batch3.rates(g, "L", "X", "X", sums=True)
+    assert r["lapsed_av_total"] == "20000000000" and r["av_weighted_lapse_rate"] is None
     # the sums go through the helper in the real tables: every published value is a multiple of the unit
     t = run_cached()["tables.csv"][1:]
     names = ("av_total", "lapsed_av_total", "retained_av", "extra_annual_cost")
@@ -363,6 +365,44 @@ def test_av_sum_is_suppressed_below_min_n_and_rounded_to_ten_million():
     assert all(got[k] for k in names), {k: len(v) for k, v in got.items()}
     assert {r[0] for r in t if r[3] in ("av_total", "lapsed_av_total")} == {"B_WINDOWS", "TRANSLATION"}
     assert all(int(v) % U == 0 for vs in got.values() for v in vs) and any(int(v) > 0 for vs in got.values() for v in vs)
+
+
+def test_av_weighted_rate_is_a_ratio_of_the_two_published_sums():
+    n = batch3.MIN_N
+    # unrounded 14e6 / 1014e6 = 0.0138; the published sums are 10e6 and 1010e6
+    g = pd.DataFrame({batch3.AV: [1.4e6] * n + [1e8] * n, "L": [1] * n + [0] * n, "X": 0})
+    r = batch3.rates(g, "L", "X", "X", sums=True)
+    assert (r["lapsed_av_total"], r["av_total"], r["av_weighted_lapse_rate"]) == ("10000000", "1010000000", "0.0099")
+    assert r["av_weighted_lapse_rate"] != f"{14e6 / 1014e6:.4f}", "not from unit values"
+    g["L"] = [1] * n + [0] * (n - 1) + [1]  # n + 1 lapsers, n - 1 others: complement under MIN_N
+    assert batch3.rates(g, "L", "X", "X", sums=True)["av_weighted_lapse_rate"] is None
+    assert batch3.rates(g, "L", "X", "X")["lapse_rate"] and "av_weighted_lapse_rate" not in batch3.rates(g, "L", "X", "X"), "no sums, no rate"
+    assert batch3.av_rate(None, "5") is None and batch3.av_rate("5", None) is None and batch3.av_rate("5", "0") is None
+    # the 11-unit one-lapser fixture publishes no AV-weighted rate through the table
+    one = pd.DataFrame({batch3.AV: [2e9] * 11, "L": [1] + [0] * 10, "X": 0})
+    rows = batch3.table("T", [("a", "x", 11, batch3.rates(one, "L", "X", "X", sums=True))])
+    assert "av_weighted_lapse_rate" not in {x[3] for x in rows}
+
+
+def test_zip_has_no_av_weighted_rate_without_its_sums():
+    t = run_cached()["tables.csv"][1:]
+    seen = 0
+    for sec, item in {(r[0], r[1]) for r in t}:
+        if sec == "C9":
+            assert not [r for r in t if r[0] == sec and r[3] == "av_weighted_lapse_rate"]
+            continue
+        for col in {r[2] for r in t if (r[0], r[1]) == (sec, item)}:
+            m = {r[3]: r[4] for r in t if (r[0], r[1], r[2]) == (sec, item, col)}
+            if "av_weighted_lapse_rate" in m:  # windows: both sums, rate = their ratio
+                assert "av_total" in m and "lapsed_av_total" in m
+                assert m["av_weighted_lapse_rate"] == f"{int(m['lapsed_av_total']) / int(m['av_total']):.4f}"
+                seen += 1
+            if "predicted_lapse_av_weighted" in m:
+                assert "av_total" in m and "retained_av" in m
+                assert m["predicted_lapse_av_weighted"] == f"{(int(m['av_total']) - int(m['retained_av'])) / int(m['av_total']):.4f}"
+                seen += 1
+    assert seen, "the simulation publishes some AV-weighted rates"
+    assert not [r for r in t if r[0] != "TRANSLATION" and "av_weighted" in r[3] and r[3] != "av_weighted_lapse_rate"]
 
 
 def test_every_av_sum_metric_passes_through_the_helper():
@@ -386,7 +426,7 @@ def test_c9_null_bucket_completes_the_year():
     for y in ("2022", "2023"):
         assert sum(n for k, n in cells.items() if k.startswith(y)) == (f["OOS_YEAR"] == y).sum(), "buckets partition the year"
     rows = batch3.c9_table(f)
-    assert {r[3] for r in rows if r[1] == "2022|null"} == {"n", "lapse_rate", "exchange_rate", "cash_rate", "av_weighted_lapse_rate"}
+    assert {r[3] for r in rows if r[1] == "2022|null"} == {"n", "lapse_rate", "exchange_rate", "cash_rate"}
     thin = batch3.c9_table(c9_frame([("2022", -1.0, 30), ("2022", np.nan, 4), ("2023", -1.0, 30), ("2023", np.nan, 12)]))
     assert {r[3] for r in thin if r[1].startswith("2022|")} == {"n", "suppressed_small_cell"}, "a thin null group is gated with its year"
     assert {r[4] for r in thin if r[1] == "2022|null" and r[3] == "n"} == {"4"} and "lapse_rate" in {r[3] for r in thin if r[1].startswith("2023|")}
