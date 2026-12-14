@@ -168,8 +168,9 @@ def design(d, spec, shift=None):
 
 
 def is_rate(k, spec):
-    """A rate variable of the model: IG_EFF, RG, NG2 or NG2_BAND as a linear term, or a dummy of the bucketed one."""
-    return k in spec["lin"] and k in RATES or k.split("=")[0] in [v + "_B" for v in spec["bucket"]]
+    """A rate variable of the model: IG_EFF, RG, NG2 or NG2_BAND as a linear term, or a dummy of the bucketed one; also (spec["focus"], optional) a
+    term of a listed variable, a linear term or an interaction 'variable:factor=level'."""
+    return k in spec["lin"] and k in RATES or k.split("=")[0] in [v + "_B" for v in spec["bucket"]] or k.split(":")[0] in spec.get("focus", ())
 
 
 def independent_columns(X, names, spec, tol=1e-8):
