@@ -5,7 +5,7 @@ The frame is test_fit_e's simulation plus the batch's extra columns (termination
 rates, channel codes). The pull's SQL runs on a made-up table in DuckDB (names swapped). Checked: window eligibility and flags (and window 90
 equal to the pulled LAPSE_90), the joint gate (one small cell suppresses the whole table), translation sign and that shift 0 gives 0, the D1 Wald
 test, the heterogeneity skip rule (counted on E10's complete-case rows), a one-month subset recorded as an error, the 3-significant-figure rounding of
-every AV sum, the null NG2_BAND bucket of C9, the exchange / cash definitions of sql/11, frozen common rows of fit / twin pairs, R4 on
+every AV sum (suppression, unit), the null NG2_BAND bucket of C9, the exchange / cash definitions of sql/11, frozen common rows of fit / twin pairs, R4 on
 cohort x OOS-month cells, the E1 twins on the same rows, variance-weighted cluster covariance against statsmodels, R4, the zip's four
 files, and that no metric is a minimum or maximum.
 Run: `uv run --no-project --python <venv python> --with duckdb --with statsmodels --with scipy python tests/run_all.py`.
@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import csv
 import io
-from decimal import Decimal
 import os
 import sys
 import tempfile
@@ -176,7 +175,7 @@ def test_translation_sign_zero_and_cost():
             assert float(m["delta_lapse"]) < 0 and float(m["delta_lapse_av_weighted"]) < 0  # the RG coefficient is negative
             assert float(m["delta_lapse_ci_low"]) <= float(m["delta_lapse"]) <= float(m["delta_lapse_ci_high"]) or float(m["delta_lapse_ci_high"]) < 0
             assert float(m["retained_av"]) > float(base["retained_av"])
-            assert abs(float(m["extra_annual_cost"]) / (s / 100 * float(m["retained_av"])) - 1) < 0.02  # both rounded to 3 significant figures
+            assert abs(float(m["extra_annual_cost"]) - s / 100 * float(m["retained_av"])) <= 1.5 * batch3.AV_UNIT  # both rounded to the 10,000,000 unit
         assert float(by[(f"{k}|ALL", "shift_50bp")][3]["delta_lapse"]) < float(by[(f"{k}|ALL", "shift_25bp")][3]["delta_lapse"])
         assert by[(f"{k}|ALL", "baseline")][2] == len(store[k]["d"]) and float(base["av_total"]) > 0
     again = batch3.translate(store["E1"], "E1", shifts=(0.25,), ndraw=100)  # fixed seed: same draws
@@ -337,24 +336,47 @@ def test_window_90_check_covers_exchange_and_cash_with_r_and_6():
     assert [r[4] for r in m if r[0] == "CHECK"] == ["0", "0", "0"] and {r[2] for r in m if r[0] == "CHECK"} == {"LAPSE_90", "EXCHANGE_90", "CASH_90"}
 
 
-def sig(v):
-    return len(Decimal(v).normalize().as_tuple().digits)
-
-
-def test_av_sums_rounded_to_three_significant_figures():
-    for x, want in ((1234567.89, "1230000"), (999999.0, "1000000"), (12.3456, "12.3"), (0.0, "0"), (98765432.1, "98800000"), (0.004567, "0.00457")):
-        assert batch3.av_sum(x) == want, (x, batch3.av_sum(x))
+def test_av_sum_is_suppressed_below_min_n_and_rounded_to_ten_million():
+    U = batch3.AV_UNIT
+    assert U == 10_000_000
+    for x, want in ((1_234_567_890.0, "1230000000"), (14_999_999.0, "10000000"), (15_000_000.0, "20000000"), (4_999_999.0, "0"), (0.0, "0")):
+        assert batch3.av_sum(x, 50) == want, (x, batch3.av_sum(x, 50))
+    assert batch3.av_sum(10**9, batch3.MIN_N) == "1000000000" and batch3.av_sum(10**9, batch3.MIN_N - 1) is None
+    assert batch3.av_sum(10**9, 0) is None
+    # 11 vs 10 unit populations: the published totals differ by a multiple of the unit, so one unit is bounded only to +/- one unit
+    base = [3_000_000_000.0] * 10
+    for single in (1_000_000.0, 4_000_000.0, 14_000_000.0, 123_456_789.0):
+        d = int(batch3.av_sum(sum(base) + single, 11)) - int(batch3.av_sum(sum(base), 10))
+        assert d % U == 0 and abs(d - single) <= U, (single, d)
+    # a cell with one lapse: lapsed_av_total is suppressed, av_total (11 units) is not
+    g = pd.DataFrame({batch3.AV: [2e9] * 11, "L": [1] + [0] * 10, "X": [0] * 11})
+    r = batch3.rates(g, "L", "X", "X", sums=True)
+    assert r["lapsed_av_total"] is None and r["av_total"] == "22000000000"
+    rows = batch3.table("T", [("a", "x", 11, r)])
+    assert {x[3] for x in rows} == {"n", "lapse_rate", "exchange_rate", "cash_rate", "av_weighted_lapse_rate", "av_total"}, "suppressed metric is omitted"
+    g["L"] = [1] * 10 + [0]  # ten lapses: published
+    assert batch3.rates(g, "L", "X", "X", sums=True)["lapsed_av_total"] == "20000000000"
+    # the sums go through the helper in the real tables: every published value is a multiple of the unit
     t = run_cached()["tables.csv"][1:]
     names = ("av_total", "lapsed_av_total", "retained_av", "extra_annual_cost")
     got = {k: [r[4] for r in t if r[3] == k] for k in names}
     assert all(got[k] for k in names), {k: len(v) for k, v in got.items()}
     assert {r[0] for r in t if r[3] in ("av_total", "lapsed_av_total")} == {"B_WINDOWS", "TRANSLATION"}
-    assert all(sig(v) <= 3 for vs in got.values() for v in vs) and any(sig(v) == 3 for vs in got.values() for v in vs)
-    assert not [r for z in run_cached().values() for r in z[1:] if "av_total" in r[3] and sig(r[4]) > 3]
-    # two overlapping populations differing by one unit's value do not differ in the published total
-    g = pd.DataFrame({batch3.AV: [1_000_000.0, 2_000_000.0], "L": [0, 1], "X": [0, 0]})
-    a, b = batch3.rates(g, "L", "X", "X", sums=True), batch3.rates(g.iloc[:1].assign(**{batch3.AV: 1_000_004.0}), "L", "X", "X", sums=True)
-    assert a["av_total"] == "3000000" and b["av_total"] == "1000000" and batch3.av_sum(1_000_004.0) == batch3.av_sum(1_000_000.0)
+    assert all(int(v) % U == 0 for vs in got.values() for v in vs) and any(int(v) > 0 for vs in got.values() for v in vs)
+
+
+def test_every_av_sum_metric_passes_through_the_helper():
+    seen, orig = [], batch3.av_sum
+    batch3.av_sum = lambda x, n: (seen.append(n), "7")[1]
+    try:
+        df = batch3.prepare(sim_cached())
+        _, store = fits()
+        cells = batch3.windows_cells(df) + batch3.translate(store["E1"], "E1", shifts=(0.25,), ndraw=20)
+    finally:
+        batch3.av_sum = orig
+    names = ("av_total", "lapsed_av_total", "retained_av", "extra_annual_cost")
+    pub = [(k, v) for c in cells for k, v in c[3].items() if "av_total" in k or "retained_av" in k or "cost" in k]
+    assert {k for k, _ in pub} == set(names) and {v for _, v in pub} == {"7"} and len(seen) == len(pub) and all(n >= 0 for n in seen)
 
 
 def test_c9_null_bucket_completes_the_year():
@@ -430,3 +452,32 @@ def test_heterogeneity_counts_complete_case_rows():
     assert val(het, "HET_TERM", "TERM=3", "", "n") == str(len(fit_e.complete_index(df[df["TERM"] == "3"], batch3.sub(batch3.E10)))) == "50"
     assert val(het, "HET_TERM", "TERM=3", "", "status") == "skipped_lt_1000"
     assert val(het, "HET_TERM", "TERM=5", "", "status") == "ok"
+
+
+def r4_cells_frame(months=("202201", "202202"), cohorts=("c1", "c2")):
+    """cohort x month cells of ten units each, full-rank cell means, one product and quarter."""
+    rng = np.random.default_rng(5)
+    rows = []
+    for ci, coh in enumerate(cohorts):
+        for mi, mo in enumerate(months):
+            rows.append(pd.DataFrame({"COHORT": coh, "OOS_MONTH": mo, "NM2_BAND_LEVEL": 1.0, "LAPSE_90": rng.integers(0, 2, 10).astype(float),
+                                      "IG_EFF": 3 + ci + rng.normal(0, 1, 10) * (mi + 1), "RG": rng.normal(0, 1, 10) + 2 * mi + ci * 0.3,
+                                      "NG2_BAND": rng.normal(0, 1, 10) + mi - ci, "PRODUCT": "P1", "OOS_QUARTER": "2022Q1",
+                                      "POLICY_RENEWAL_CREDITING_RATE": 4.0 + ci}))
+    return pd.concat(rows, ignore_index=True)
+
+
+def test_r4_saturated_or_single_cluster_is_an_error_row_not_a_crash():
+    for months, cohorts, why in ((("202201", "202202"), ("c1", "c2"), "do not exceed"), (("202201",), ("c1", "c2", "c3", "c4", "c5", "c6"), "fewer than two clusters")):
+        coef, met = batch3.r4(r4_cells_frame(months, cohorts))
+        assert val(met, "R4", "fit", "", "status") == "error" and why in val(met, "R4", "fit", "", "error") and not coef, months
+    # the batch goes on and writes the zip when R4 cannot be fitted: only four such cells survive
+    raw = sim_cached()
+    keep = raw.groupby(["COHORT", "OOS_MONTH"]).cumcount() < 10
+    cells = raw[keep].groupby(["COHORT", "OOS_MONTH"]).size()
+    pick = cells[cells == 10].index[:3]
+    sel = raw[keep].set_index(["COHORT", "OOS_MONTH"]).loc[list(pick)].reset_index()
+    with tempfile.TemporaryDirectory() as tmp:
+        z = read_zip(batch3.run(sel, out_dir=tmp, models={"E1": batch3.all_models()["E1"]}, het_min=10**9, ndraw=20))
+    m = [r for r in z["metrics.csv"][1:] if r[0] == "R4"]
+    assert val(m, "R4", "fit", "", "status") == "error" and sorted(z) == ["coefficients.csv", "manifest.csv", "metrics.csv", "tables.csv"]

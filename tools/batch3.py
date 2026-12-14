@@ -29,8 +29,10 @@ coefficient vector from N(b, V) with V clustered by OOS month, seed fixed.
 DISCLOSURE RULE (aggregates only: never the key or a row). A published table is one section; if any of its cells has 0 < n < MIN_N (10), the
 whole table returns n only plus the row (gate, suppressed_small_cell). No minimum or maximum is written anywhere; quantiles are. Sums of account
 value (windows' AV totals, lapsed AV totals, translation AV totals, expected retained AV, extra crediting cost) are written for cells with
-n >= MIN_N in tables that pass the gate, every one rounded to 3 significant figures by av_sum() at output time, so differencing overlapping
-populations does not recover one unit's value. Model outputs as in fit_e: a categorical level with fewer than
+n >= MIN_N in tables that pass the gate, every one through av_sum() at output time: (a) published only if the units whose account value is summed
+(all eligible units for a total, the lapsed units for a lapsed total, every unit of the cell for an expected retained value or a cost) number at least
+MIN_N, else the metric is omitted, as the n-only convention omits values; (b) rounded to the nearest 10,000,000 (a fixed absolute unit), so the
+difference of two published totals bounds one unit's value only to within +/- 10,000,000. Model outputs as in fit_e: a categorical level with fewer than
 MIN_N units returns its n only. C9 is the exception to one-gate-per-table: its buckets of one OOS_YEAR partition that year's units and years are
 disjoint, so it is gated per OOS_YEAR (a year with a bucket of 0 < n < MIN_N returns n only, gate row '<year>|gate'; other years publish);
 no all-years total is published in C9. NG2_BAND is clipped into open end buckets '<=-4.00' and '>=0.00' first; a null NG2_BAND is the bucket 'null' (the buckets
@@ -102,21 +104,28 @@ def prepare(raw):
 
 # ---- disclosure ---------------------------------------------------------------------------------------------------------------------------
 def table(section, cells):
-    """Rows of one published table. cells = [(item, column, n, {metric: value})]. Joint gate: one cell with 0 < n < MIN_N returns every cell's n only."""
+    """Rows of one published table. cells = [(item, column, n, {metric: value})]. Joint gate: one cell with 0 < n < MIN_N returns every cell's n only.
+    A metric whose value is None (a suppressed av_sum) is omitted."""
     gated = any(0 < n < MIN_N for _, _, n, _ in cells)
     rows = []
     for item, col, n, metrics in cells:
         rows.append((section, item, col, "n", str(n)))
         if not gated:
-            rows += [(section, item, col, k, str(v)) for k, v in metrics.items()]
+            rows += [(section, item, col, k, str(v)) for k, v in metrics.items() if v is not None]
     if gated:
         rows.append((section, "gate", "", "suppressed_small_cell", "1"))
     return rows
 
 
-def av_sum(x):
-    """Every published sum of account value (and the crediting cost): 3 significant figures, as text."""
-    return np.format_float_positional(float(f"{float(x):.3g}"), trim="-")
+AV_UNIT = 10_000_000
+
+
+def av_sum(x, contributors):
+    """Every published sum of account value (and the crediting cost), as text: None (suppressed) unless the units summed number at least MIN_N,
+    else rounded to the nearest AV_UNIT."""
+    if contributors < MIN_N:
+        return None
+    return str(int(np.floor(float(x) / AV_UNIT + 0.5)) * AV_UNIT)
 
 
 def rates(g, lap, exch, cash, sums=False):
@@ -127,7 +136,7 @@ def rates(g, lap, exch, cash, sums=False):
     if tot > 0:
         out["av_weighted_lapse_rate"] = f"{(a[AV] * a[lap]).sum() / tot:.4f}"
     if sums:
-        out["av_total"], out["lapsed_av_total"] = av_sum(tot), av_sum((a[AV] * a[lap]).sum())
+        out["av_total"], out["lapsed_av_total"] = av_sum(tot, len(a)), av_sum((a[AV] * a[lap]).sum(), int((a[lap] == 1).sum()))
     return out
 
 
@@ -253,9 +262,11 @@ def r4(df, name="R4"):
         g = pd.factorize(cells["OOS_MONTH"])[0]
         if g.max() < 1:
             raise ValueError("fewer than two clusters")
+        if len(cells) <= len(keep):
+            raise ValueError(f"{len(cells)} cells do not exceed the {len(keep)} design columns")
         res = sm.WLS(cells["Y"].to_numpy(float), X[:, keep], weights=cells["n"].to_numpy(float)).fit(cov_type="cluster", cov_kwds={"groups": g})
-    except (ValueError, np.linalg.LinAlgError) as e:
-        add("fit", "", "status", "error"), add("fit", "", "error", fit_e.clean(e))
+    except (ValueError, ZeroDivisionError, np.linalg.LinAlgError) as e:  # ZeroDivisionError: cluster covariance with no residual df
+        add("fit", "", "status", "error"), add("fit", "", "error", fit_e.clean(e) or type(e).__name__)
         return coef, m
     add("fit", "", "clusters_oos_month", int(g.max()) + 1), add("fit", "", "r2", fmt(res.rsquared)), add("fit", "", "status", "ok")
     ci = res.conf_int()
@@ -310,15 +321,15 @@ def translate(st, name, shifts=SHIFTS, ndraw=NDRAW, seed=SEED):
     cells = []
     for j, g in enumerate(grp):
         n = int(M[:, j].sum())
-        cells.append((f"{name}|{g}", "baseline", n, {"av_total": av_sum(MA[:, j].sum()), "predicted_lapse": fmt(Wc[:, j] @ p0),
-                                                    "predicted_lapse_av_weighted": fmt(Wa[:, j] @ p0), "retained_av": av_sum(MA[:, j] @ (1 - p0))}))
+        cells.append((f"{name}|{g}", "baseline", n, {"av_total": av_sum(MA[:, j].sum(), n), "predicted_lapse": fmt(Wc[:, j] @ p0),
+                                                    "predicted_lapse_av_weighted": fmt(Wa[:, j] @ p0), "retained_av": av_sum(MA[:, j] @ (1 - p0), n)}))
         for s in shifts:
             m = {}
             for tag, W, D, p in (("", Wc, dc, ps), ("_av_weighted", Wa, da, ps)):
                 lo, hi = np.quantile(D[s][j], [0.025, 0.975])
                 m[f"delta_lapse{tag}"], m[f"delta_lapse{tag}_ci_low"], m[f"delta_lapse{tag}_ci_high"] = fmt(W[:, j] @ (p[s] - p0)), fmt(lo), fmt(hi)
             ret = MA[:, j] @ (1 - ps[s])
-            m["retained_av"], m["extra_annual_cost"] = av_sum(ret), av_sum(s / 100 * ret)
+            m["retained_av"], m["extra_annual_cost"] = av_sum(ret, n), av_sum(s / 100 * ret, n)
             cells.append((f"{name}|{g}", f"shift_{round(s * 100)}bp", n, m))
     return cells
 
